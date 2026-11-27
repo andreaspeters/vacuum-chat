@@ -29,9 +29,109 @@ public:
         network.onSyncFinished(reply);
     }
 
+    static MatrixOlmCrypto &crypto(MatrixNetwork &network)
+    {
+        return network.FOlmCrypto;
+    }
+
+    static bool decryptOlm(MatrixNetwork &network, const QString &sender,
+        const QString &senderKey, int messageType, const QByteArray &ciphertext,
+        QString &sessionId, const QString &senderDevice)
+    {
+        QByteArray plaintext;
+        network.runDatabase([&](MatrixDatabase &database) {
+            plaintext = network.FOlmCrypto.decryptOlm(database, sender, senderKey,
+                messageType, ciphertext, sessionId, senderDevice);
+        });
+        return !plaintext.isEmpty();
+    }
+
+    static void configureE2eeSync(MatrixNetwork &network, MatrixDatabaseWorker *worker,
+        const QString &userId, const QString &deviceId)
+    {
+        network.FUserId = userId;
+        network.FDeviceId = deviceId;
+        network.FAccesToken = QStringLiteral("synthetic-e2ee-token");
+        network.FFilterCreationAttempted = true;
+        network.setDatabaseWorker(worker);
+    }
+
+    static QList<MatrixTextEvent> history(const MatrixNetwork &network, const QString &roomId)
+    {
+        return network.FMessageHistory.value(roomId);
+    }
+
+    static int pendingOlmRoomKeyCount(const MatrixNetwork &network, const QString &userId)
+    {
+        return network.FPendingOlmRoomKeyEvents.value(userId).size();
+    }
+
     static void setAccessToken(MatrixNetwork &network, const QString &token)
     {
         network.FAccesToken = token;
+    }
+
+    static void resetPendingOlmRoomKeyEvents(MatrixNetwork &network, const QString &userId)
+    {
+        network.FPendingOlmRoomKeyEvents.remove(userId);
+    }
+
+    static bool loadOlmSession(MatrixDatabaseWorker *worker, const QString &userId,
+        const QString &deviceId, QString &sessionId, QByteArray *storedPickle = nullptr)
+    {
+        bool loaded = false;
+        QMetaObject::invokeMethod(worker, [&]() {
+            worker->execute([&](MatrixDatabase &database) {
+                QByteArray pickle;
+                loaded = database.loadOlmSession(userId, deviceId, sessionId, pickle);
+                if (storedPickle)
+                    *storedPickle = pickle;
+            });
+        }, Qt::BlockingQueuedConnection);
+        return loaded;
+    }
+
+    static QString olmSessionId(MatrixNetwork &network, const QString &userId,
+        const QString &deviceId)
+    {
+        QString sessionId;
+        network.runDatabase([&](MatrixDatabase &database) {
+            sessionId = network.FOlmCrypto.olmSessionId(database, userId, deviceId);
+        });
+        return sessionId;
+    }
+
+    static bool loadDeviceKeys(MatrixDatabaseWorker *worker, const QString &userId,
+        const QString &deviceId, QByteArray *storedKeys = nullptr)
+    {
+        bool loaded = false;
+        QMetaObject::invokeMethod(worker, [&]() {
+            worker->execute([&](MatrixDatabase &database) {
+                QByteArray keys;
+                loaded = database.loadDeviceKeys(userId, deviceId, keys);
+                if (storedKeys)
+                    *storedKeys = keys;
+            });
+        }, Qt::BlockingQueuedConnection);
+        return loaded;
+    }
+
+    static bool loadMegolmSession(MatrixDatabaseWorker *worker, const QString &sessionId,
+        QString &roomId, QString &senderKey)
+    {
+        bool loaded = false;
+        QMetaObject::invokeMethod(worker, [&]() {
+            worker->execute([&](MatrixDatabase &database) {
+                QByteArray pickle;
+                loaded = database.loadMegolmSession(sessionId, roomId, senderKey, pickle);
+            });
+        }, Qt::BlockingQueuedConnection);
+        return loaded;
+    }
+
+    static void retryPendingOlmRoomKeyEvents(MatrixNetwork &network, const QString &userId)
+    {
+        network.retryPendingOlmRoomKeyEvents(userId);
     }
 
     static void setUserId(MatrixNetwork &network, const QString &userId)
@@ -129,6 +229,16 @@ public:
             event.metadata.insert(key, QStringLiteral("private value"));
         event.metadata.insert(QStringLiteral("sentinel_field"), QStringLiteral("preserve"));
         network.FMessageHistory[roomId].append(event);
+    }
+
+    static void prepareE2eeSync(MatrixNetwork &network, MatrixDatabaseWorker *worker,
+        const QString &userId, const QString &deviceId)
+    {
+        network.FUserId = userId;
+        network.FDeviceId = deviceId;
+        network.FAccesToken = QStringLiteral("synthetic-e2ee-token");
+        network.FFilterCreationAttempted = true;
+        network.setDatabaseWorker(worker);
     }
 
     static QList<MatrixTextEvent> cachedTextEvents(const MatrixNetwork &network,
@@ -811,6 +921,326 @@ bool testStoredRoomMapping()
 
 } // namespace
 
+bool testOlmRoomKeyArrivingBeforeDeviceKeys()
+{
+#if !HAVE_OLM
+    return true;
+#else
+    const QString receiverUser = QStringLiteral("@receiver:example.org");
+    const QString receiverDevice = QStringLiteral("RECEIVER");
+    const QString senderUser = QStringLiteral("@sender:example.org");
+    const QString senderDevice = QStringLiteral("SENDER");
+    const QString roomId = QStringLiteral("!olm-room-key:example.org");
+    QTemporaryDir profileDirectory;
+    QTcpServer server;
+    if (!profileDirectory.isValid() || !server.listen(QHostAddress::LocalHost, 0))
+        return false;
+
+    QThread databaseThread;
+    auto *worker = new MatrixDatabaseWorker;
+    worker->moveToThread(&databaseThread);
+    QObject::connect(&databaseThread, &QThread::finished, worker, &QObject::deleteLater);
+    databaseThread.start();
+    bool opened = false;
+    QMetaObject::invokeMethod(worker, [&]() {
+        opened = worker->openForAccount(profileDirectory.path(),
+            QStringLiteral("https://matrix.example"), receiverUser);
+    }, Qt::BlockingQueuedConnection);
+    if (!opened) {
+        databaseThread.quit();
+        databaseThread.wait();
+        return false;
+    }
+
+    MatrixNetwork network;
+    MatrixNetworkTestAccess::prepareE2eeSync(network, worker, receiverUser, receiverDevice);
+    MatrixNetworkTestAccess::setAccessToken(network, QStringLiteral("synthetic-e2ee-token"));
+    network.setServerUrl(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()));
+    MatrixOlmCrypto &receiverCrypto = MatrixNetworkTestAccess::crypto(network);
+    QByteArray receiverPickleKey;
+    QByteArray receiverPickle;
+    const bool receiverInitialized = receiverCrypto.initializeNewAccount(receiverUser,
+        receiverDevice, receiverPickleKey, receiverPickle);
+    const QJsonObject receiverUpload = receiverInitialized
+        ? QJsonDocument::fromJson(receiverCrypto.prepareKeysUpload(receiverUser,
+            receiverDevice, 1, false)).object() : QJsonObject();
+    const QJsonObject receiverIdentity = QJsonDocument::fromJson(
+        receiverCrypto.identityKeysJson()).object();
+    const QJsonObject receiverKeys = receiverUpload.value(QStringLiteral("one_time_keys")).toObject();
+    const QString receiverOneTimeKey = receiverKeys.isEmpty() ? QString()
+        : receiverKeys.constBegin().value().toObject().value(QStringLiteral("key")).toString();
+    bool receiverSaved = false;
+    QMetaObject::invokeMethod(worker, [&]() {
+        worker->execute([&](MatrixDatabase &database) {
+            receiverSaved = receiverCrypto.persistAccount(database);
+            receiverSaved = receiverSaved && database.saveOlmAccount(receiverUser, receiverDevice,
+                receiverPickleKey, receiverPickle);
+        });
+    }, Qt::BlockingQueuedConnection);
+    bool receiverDeviceKeysSaved = false;
+    QMetaObject::invokeMethod(worker, [&]() {
+        worker->execute([&](MatrixDatabase &database) {
+            receiverDeviceKeysSaved = database.saveDeviceKeys(receiverUser, receiverDevice,
+                QJsonDocument(receiverUpload.value(QStringLiteral("device_keys")).toObject())
+                    .toJson(QJsonDocument::Compact));
+        });
+    }, Qt::BlockingQueuedConnection);
+
+    MatrixOlmCrypto senderCrypto;
+    QByteArray senderPickleKey;
+    QByteArray senderPickle;
+    const bool senderInitialized = senderCrypto.initializeNewAccount(senderUser,
+        senderDevice, senderPickleKey, senderPickle);
+    const QJsonObject senderUpload = senderInitialized
+        ? QJsonDocument::fromJson(senderCrypto.prepareKeysUpload(senderUser,
+            senderDevice, 0, false)).object() : QJsonObject();
+    const QJsonObject senderDeviceKeys = senderUpload.value(QStringLiteral("device_keys")).toObject();
+    const QJsonObject senderIdentity = QJsonDocument::fromJson(
+        senderCrypto.identityKeysJson()).object();
+    const QString senderCurve = senderIdentity.value(QStringLiteral("curve25519")).toString();
+    const QString senderEd = senderIdentity.value(QStringLiteral("ed25519")).toString();
+    const QString receiverCurve = receiverIdentity.value(QStringLiteral("curve25519")).toString();
+    const QString receiverEd = receiverIdentity.value(QStringLiteral("ed25519")).toString();
+
+    QString megolmSessionId;
+    QByteArray megolmSessionKey;
+    QByteArray megolmPickle;
+    const bool megolmCreated = senderCrypto.createOutboundMegolmSessionData(roomId,
+        megolmSessionId, megolmSessionKey, megolmPickle);
+    const QJsonObject roomMessage{
+        {QStringLiteral("type"), QStringLiteral("m.room.message")},
+        {QStringLiteral("room_id"), roomId},
+        {QStringLiteral("sender"), senderUser},
+        {QStringLiteral("content"), QJsonObject{
+            {QStringLiteral("msgtype"), QStringLiteral("m.text")},
+            {QStringLiteral("body"), QStringLiteral("room key recovered")}}}};
+    const QByteArray megolmCiphertext = megolmCreated
+        ? senderCrypto.encryptMegolmData(roomId,
+            QJsonDocument(roomMessage).toJson(QJsonDocument::Compact), megolmSessionId,
+            megolmPickle) : QByteArray();
+    QString olmSessionId;
+    QByteArray olmPickle;
+    const bool olmSessionCreated = !receiverOneTimeKey.isEmpty() &&
+        senderCrypto.createOlmSessionData(receiverUser, receiverDevice, receiverCurve.toUtf8(),
+            receiverOneTimeKey.toUtf8(), olmSessionId, olmPickle);
+    const QJsonObject olmPayload{
+        {QStringLiteral("sender"), senderUser},
+        {QStringLiteral("sender_device"), senderDevice},
+        {QStringLiteral("recipient"), receiverUser},
+        {QStringLiteral("keys"), QJsonObject{{QStringLiteral("ed25519"), senderEd}}},
+        {QStringLiteral("recipient_keys"), QJsonObject{{QStringLiteral("ed25519"), receiverEd}}},
+        {QStringLiteral("type"), QStringLiteral("m.room_key")},
+        {QStringLiteral("content"), QJsonObject{
+            {QStringLiteral("algorithm"), QStringLiteral("m.megolm.v1.aes-sha2")},
+            {QStringLiteral("room_id"), roomId},
+            {QStringLiteral("session_id"), megolmSessionId},
+            {QStringLiteral("session_key"), QString::fromUtf8(megolmSessionKey)}}}};
+    QJsonObject deviceKeysForQuery = senderDeviceKeys;
+    const QString senderCurveId = QStringLiteral("curve25519:%1").arg(senderDevice);
+    QJsonObject senderKeys = deviceKeysForQuery.value(QStringLiteral("keys")).toObject();
+    senderKeys.insert(senderCurveId, senderCurve);
+    deviceKeysForQuery.insert(QStringLiteral("keys"), senderKeys);
+    QJsonObject signedSenderKeys = deviceKeysForQuery;
+    signedSenderKeys.remove(QStringLiteral("signatures"));
+    signedSenderKeys.remove(QStringLiteral("unsigned"));
+    const QByteArray senderDeviceSignature = senderCrypto.signCanonicalJson(
+        senderCrypto.canonicalJson(signedSenderKeys));
+    deviceKeysForQuery.insert(QStringLiteral("signatures"), QJsonObject{{senderUser,
+        QJsonObject{{QStringLiteral("ed25519:%1").arg(senderDevice),
+            QString::fromLatin1(senderDeviceSignature)}}}});
+    const bool deviceKeyFixtureValid = senderCrypto.verifyDeviceKeys(senderUser,
+        senderDevice, deviceKeysForQuery);
+    const bool senderCurveMatchesDeviceKey = senderKeys.value(senderCurveId).toString() == senderCurve;
+    int olmMessageType = -1;
+    const QByteArray olmCiphertext = olmSessionCreated
+        ? senderCrypto.encryptOlmData(receiverUser, receiverDevice,
+            QJsonDocument(olmPayload).toJson(QJsonDocument::Compact), olmMessageType,
+            olmSessionId, olmPickle) : QByteArray();
+    if (!receiverInitialized || !receiverSaved || senderDeviceKeys.isEmpty() || !deviceKeyFixtureValid ||
+        !senderCurveMatchesDeviceKey || !receiverDeviceKeysSaved ||
+        !megolmCreated || megolmCiphertext.isEmpty() || !olmSessionCreated ||
+        olmCiphertext.isEmpty() || olmMessageType != 0) {
+        std::cerr << "Olm room-key fixture setup: receiver_initialized=" << receiverInitialized
+            << ", receiver_account_saved=" << receiverSaved
+            << ", receiver_device_keys_saved=" << receiverDeviceKeysSaved
+            << ", sender_device_keys=" << !senderDeviceKeys.isEmpty()
+            << ", device_key_signature_valid=" << deviceKeyFixtureValid
+            << ", sender_curve_matches_device_key=" << senderCurveMatchesDeviceKey
+            << ", receiver_device_keys_saved=" << receiverDeviceKeysSaved
+            << ", one_time_key_entries=" << receiverKeys.size()
+            << ", one_time_key_id=" << receiverKeys.keys().value(0).toStdString()
+            << ", megolm_created=" << megolmCreated
+            << ", megolm_ciphertext_bytes=" << megolmCiphertext.size()
+            << ", receiver_curve_chars=" << receiverCurve.size()
+            << ", receiver_otk_chars=" << receiverOneTimeKey.size()
+            << ", olm_session_created=" << olmSessionCreated
+            << ", olm_ciphertext_bytes=" << olmCiphertext.size()
+            << ", olm_message_type=" << olmMessageType << '\n';
+        network.setDatabaseWorker(nullptr);
+        QMetaObject::invokeMethod(worker, [worker]() { worker->close(); }, Qt::BlockingQueuedConnection);
+        databaseThread.quit();
+        databaseThread.wait();
+        return false;
+    }
+
+    const QString receiverCurveId = QStringLiteral("curve25519:%1").arg(receiverDevice);
+    const QString receiverCurveKey = receiverUpload.value(QStringLiteral("device_keys")).toObject()
+        .value(QStringLiteral("keys")).toObject().value(receiverCurveId).toString();
+    const QJsonObject toDeviceEvent{
+        {QStringLiteral("type"), QStringLiteral("m.room.encrypted")},
+        {QStringLiteral("sender"), senderUser},
+        {QStringLiteral("content"), QJsonObject{
+            {QStringLiteral("algorithm"), QStringLiteral("m.olm.v1.curve25519-aes-sha2")},
+            {QStringLiteral("sender_key"), senderCurve},
+            {QStringLiteral("ciphertext"), QJsonObject{{receiverCurveKey, QJsonObject{
+                {QStringLiteral("type"), olmMessageType},
+                {QStringLiteral("body"), QString::fromUtf8(olmCiphertext)}}}}}}}};
+    const QJsonObject encryptionState{
+        {QStringLiteral("type"), QStringLiteral("m.room.encryption")},
+        {QStringLiteral("state_key"), QString()},
+        {QStringLiteral("content"), QJsonObject{{QStringLiteral("algorithm"),
+            QStringLiteral("m.megolm.v1.aes-sha2")}}}};
+    const QJsonObject encryptedTimelineEvent{
+        {QStringLiteral("event_id"), QStringLiteral("$olm-room-message")},
+        {QStringLiteral("type"), QStringLiteral("m.room.encrypted")},
+        {QStringLiteral("sender"), senderUser},
+        {QStringLiteral("origin_server_ts"), 1700000000000LL},
+        {QStringLiteral("content"), QJsonObject{
+            {QStringLiteral("algorithm"), QStringLiteral("m.megolm.v1.aes-sha2")},
+            {QStringLiteral("session_id"), megolmSessionId},
+            {QStringLiteral("ciphertext"), QString::fromUtf8(megolmCiphertext)},
+            {QStringLiteral("sender_key"), senderCurve}}}};
+    const QJsonObject roomData{
+        {QStringLiteral("state"), QJsonObject{{QStringLiteral("events"), QJsonArray{encryptionState}}}},
+        {QStringLiteral("timeline"), QJsonObject{{QStringLiteral("events"),
+            QJsonArray{encryptedTimelineEvent}}}}};
+    const QByteArray deviceKeysJson = QJsonDocument(QJsonObject{
+        {QStringLiteral("device_keys"), QJsonObject{{senderUser,
+            QJsonObject{{senderDevice, deviceKeysForQuery}}}}}}).toJson(QJsonDocument::Compact);
+    bool deviceKeysQueryReceived = false;
+    bool deviceKeysResponseSent = false;
+    connectHttpRequestHandler(server, [deviceKeysJson, &deviceKeysQueryReceived,
+        &deviceKeysResponseSent](QTcpSocket *socket) {
+        const QByteArray request = socket->readAll();
+        if (!request.startsWith("POST /_matrix/client/v3/keys/query"))
+            return;
+        deviceKeysQueryReceived = true;
+        QByteArray response = QByteArrayLiteral(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");
+        response += QByteArray::number(deviceKeysJson.size());
+        response += QByteArrayLiteral("\r\nConnection: close\r\n\r\n") + deviceKeysJson;
+        socket->write(response);
+        deviceKeysResponseSent = true;
+        socket->disconnectFromHost();
+    });
+
+    const QJsonObject syncResponse{
+        {QStringLiteral("next_batch"), QStringLiteral("$olm-key-next")},
+        {QStringLiteral("to_device"), QJsonObject{{QStringLiteral("events"), QJsonArray{toDeviceEvent}}}},
+        {QStringLiteral("rooms"), QJsonObject{{QStringLiteral("join"),
+            QJsonObject{{roomId, roomData}}}}}};
+    MatrixNetworkTestAccess::processSyncResponse(network,
+        new SyntheticSyncReply(QJsonDocument(syncResponse).toJson(QJsonDocument::Compact), &network));
+    MatrixNetworkTestAccess::suppressBackgroundSync(network);
+    const int pendingAfterSync = MatrixNetworkTestAccess::pendingOlmRoomKeyCount(network, senderUser);
+
+    bool deviceQueryCompleted = false;
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&network, &MatrixNetwork::deviceKeysReceived, &loop,
+        [&](const QString &userId, const QString &deviceId, const QJsonObject &) {
+            if (userId == senderUser && deviceId == senderDevice) {
+                deviceQueryCompleted = true;
+                loop.quit();
+            }
+        });
+    timeout.start(3000);
+    if (!deviceQueryCompleted)
+        loop.exec();
+    MatrixNetworkTestAccess::retryPendingOlmRoomKeyEvents(network, senderUser);
+    QEventLoop settleLoop;
+    QTimer::singleShot(50, &settleLoop, &QEventLoop::quit);
+    settleLoop.exec();
+    const QList<MatrixTextEvent> history = MatrixNetworkTestAccess::history(network, roomId);
+    bool recovered = false;
+    for (const MatrixTextEvent &event : history)
+        recovered = recovered || (event.eventId == QStringLiteral("$olm-room-message") &&
+            event.eventType == QStringLiteral("m.room.message") &&
+            event.content == QStringLiteral("room key recovered"));
+    QString savedRoomId;
+    QString savedSenderKey;
+    const bool megolmSessionSaved = MatrixNetworkTestAccess::loadMegolmSession(worker,
+        megolmSessionId, savedRoomId, savedSenderKey);
+    QString boundOlmSessionId;
+    const bool olmSessionBound = MatrixNetworkTestAccess::loadOlmSession(worker,
+        senderUser, senderDevice, boundOlmSessionId);
+    QString preBindingOlmSessionId;
+    QByteArray preBindingOlmPickle;
+    const bool olmSessionStillKeyedByCurve = MatrixNetworkTestAccess::loadOlmSession(worker,
+        senderUser, senderCurve, preBindingOlmSessionId, &preBindingOlmPickle);
+    QByteArray persistedSenderDeviceKeys;
+    const bool senderDeviceKeysPersisted = MatrixNetworkTestAccess::loadDeviceKeys(
+        worker, senderUser, senderDevice, &persistedSenderDeviceKeys);
+    const QJsonObject persistedSenderKeys = QJsonDocument::fromJson(persistedSenderDeviceKeys)
+        .object().value(QStringLiteral("keys")).toObject();
+    const bool persistedCurveMatches = persistedSenderKeys
+        .value(QStringLiteral("curve25519:%1").arg(senderDevice)).toString() == senderCurve;
+    const bool persistedEdMatches = persistedSenderKeys
+        .value(QStringLiteral("ed25519:%1").arg(senderDevice)).toString() == senderEd;
+    bool olmBindingAttempted = false;
+    bool olmBindingSucceeded = false;
+    QByteArray directBindPickle;
+    bool directBindAttempted = false;
+    bool directBindSucceeded = false;
+    QMetaObject::invokeMethod(worker, [&]() {
+        worker->execute([&](MatrixDatabase &database) {
+            QString oldSessionId;
+            QByteArray oldPickle;
+            olmBindingAttempted = database.loadOlmSession(senderUser, senderCurve,
+                oldSessionId, oldPickle);
+            if (olmBindingAttempted)
+                olmBindingSucceeded = receiverCrypto.bindOlmSessionToDevice(database,
+                    senderUser, senderCurve, senderDevice);
+            directBindAttempted = database.bindOlmSessionDevice(senderUser, senderCurve,
+                senderDevice, olmSessionId, preBindingOlmPickle);
+        });
+    }, Qt::BlockingQueuedConnection);
+    const QString inMemoryOlmSessionId = MatrixNetworkTestAccess::olmSessionId(
+        network, senderUser, senderDevice);
+    MatrixNetworkTestAccess::resetPendingOlmRoomKeyEvents(network, senderUser);
+    if (!deviceQueryCompleted || !recovered)
+        std::cerr << "Olm room-key recovery stages: query_received=" << deviceKeysQueryReceived
+            << ", response_sent=" << deviceKeysResponseSent
+            << ", device_keys_received=" << deviceQueryCompleted
+            << ", pending_after_sync=" << pendingAfterSync
+            << ", pending_olm_keys=" << MatrixNetworkTestAccess::pendingOlmRoomKeyCount(network, senderUser)
+            << ", olm_session_bound=" << olmSessionBound
+            << ", olm_session_still_curve_keyed=" << olmSessionStillKeyedByCurve
+            << ", bound_session_id_matches=" << (boundOlmSessionId == olmSessionId)
+            << ", old_session_id_matches=" << (preBindingOlmSessionId == olmSessionId)
+            << ", in_memory_session_id_matches=" << (inMemoryOlmSessionId == olmSessionId)
+            << ", sender_device_keys_persisted=" << senderDeviceKeysPersisted
+            << ", persisted_curve_matches=" << persistedCurveMatches
+            << ", persisted_ed_matches=" << persistedEdMatches
+            << ", olm_binding_attempted=" << olmBindingAttempted
+            << ", olm_binding_succeeded=" << olmBindingSucceeded
+            << ", direct_bind_attempted=" << directBindAttempted
+            << ", direct_bind_succeeded=" << directBindSucceeded
+            << ", megolm_session_saved=" << megolmSessionSaved
+            << ", saved_room_matches=" << (savedRoomId == roomId)
+            << ", saved_sender_key_matches=" << (savedSenderKey == senderCurve)
+            << ", history_events=" << history.size()
+            << ", device_key_json_bytes=" << deviceKeysJson.size() << '\n';
+    network.setDatabaseWorker(nullptr);
+    QMetaObject::invokeMethod(worker, [worker]() { worker->close(); }, Qt::BlockingQueuedConnection);
+    databaseThread.quit();
+    databaseThread.wait();
+    return deviceQueryCompleted && recovered;
+#endif
+}
+
 bool testRedactionMetadataSanitization();
 
 int main(int argc, char **argv)
@@ -818,6 +1248,8 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     if (!testStoredRoomMapping())
         return 1;
+    if (!testOlmRoomKeyArrivingBeforeDeviceKeys())
+        return fail("an Olm room key received before its sender-device query was not retried");
     if (!testExistingDirectChatReuse())
         return fail("Send Message did not reuse the joined direct room for the exact contact");
     if (!testRoomNameFallsBackToFullState())

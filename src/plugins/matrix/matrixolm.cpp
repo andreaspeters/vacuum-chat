@@ -1324,6 +1324,45 @@ QByteArray MatrixOlmCrypto::decryptOlm(MatrixDatabase &database, const QString &
 #endif
 }
 
+bool MatrixOlmCrypto::bindOlmSessionToDevice(MatrixDatabase &database,
+                                             const QString &senderUserId,
+                                             const QString &senderKey,
+                                             const QString &deviceId)
+{
+#if HAVE_OLM
+    if (!FAccount || senderUserId.isEmpty() || senderKey.isEmpty() || deviceId.isEmpty())
+        return false;
+    const QString oldSessionKey = senderUserId + QLatin1Char(':') + senderKey;
+    const QString deviceSessionKey = senderUserId + QLatin1Char(':') + deviceId;
+    if (oldSessionKey == deviceSessionKey)
+        return true;
+    const auto oldMemory = FOlmSessions.value(oldSessionKey);
+    OlmSession *session = oldMemory.isNull()
+        ? nullptr : reinterpret_cast<OlmSession *>(oldMemory->data());
+    if (!session)
+        return false;
+    const size_t idLength = olm_session_id_length(session);
+    QByteArray sessionIdBytes(static_cast<int>(idLength), Qt::Uninitialized);
+    if (olm_session_id(session, sessionIdBytes.data(), idLength) == olm_error())
+        return false;
+    const QString sessionId = QString::fromUtf8(sessionIdBytes);
+    const size_t pickleLength = olm_pickle_session_length(session);
+    QByteArray pickle(static_cast<int>(pickleLength), Qt::Uninitialized);
+    if (olm_pickle_session(session, FPickleKey.constData(),
+            static_cast<size_t>(FPickleKey.size()), pickle.data(), pickleLength) == olm_error() ||
+        !database.bindOlmSessionDevice(senderUserId, senderKey, deviceId, sessionId, pickle))
+        return false;
+    FOlmSessions.remove(oldSessionKey);
+    FOlmSessionPickles.remove(oldSessionKey);
+    FOlmSessions.insert(deviceSessionKey, oldMemory);
+    FOlmSessionPickles.insert(deviceSessionKey, pickle);
+    return true;
+#else
+    Q_UNUSED(database); Q_UNUSED(senderUserId); Q_UNUSED(senderKey); Q_UNUSED(deviceId);
+    return false;
+#endif
+}
+
 QString MatrixOlmCrypto::olmSessionId(MatrixDatabase &database, const QString &userId,
                                       const QString &deviceId) const
 {

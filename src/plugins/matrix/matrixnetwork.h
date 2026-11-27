@@ -297,6 +297,7 @@ private:
 	bool replacePendingEvent(const QString &roomId, const QString &transactionId,
 		const MatrixTextEvent &serverEvent);
 	void retryPendingEncryptedEvents(const QString &roomId, const QString &sessionId);
+	void retryPendingOlmRoomKeyEvents(const QString &userId);
 	void sendForwardedRoomKey(const QString &userId, const QString &deviceId,
 		const QString &roomId, const QString &sessionId, const QString &requestId,
 		quint32 minimumIndex = 0);
@@ -364,6 +365,7 @@ private:
 	QMap<QString, MemberRedactionBatch> FMemberRedactionBatches;
 	QMap<QString, QJsonArray> FPendingRoomEncryptionSends;
 	QSet<QString> FPendingOlmRecoveryDevices;
+	QMap<QString, QJsonArray> FPendingOlmRoomKeyEvents;
 	QMap<QString, QPair<QString, QJsonObject>> FPendingForcedOlmEvents;
 	QSet<QString> FJoinedMembersRequests;
 	QSet<QString> FJoinedMembersLoaded;

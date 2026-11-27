@@ -96,6 +96,8 @@ public:
                           const QString &senderKey, int messageType,
                           const QByteArray &ciphertext, QString &sessionId,
                           const QString &senderDeviceId = QString());
+    bool bindOlmSessionToDevice(MatrixDatabase &database, const QString &senderUserId,
+                                const QString &senderKey, const QString &deviceId);
     QString olmSessionId(MatrixDatabase &database, const QString &userId,
                          const QString &deviceId) const;
     QString olmSessionIdWithPickle(const QString &userId, const QString &deviceId,

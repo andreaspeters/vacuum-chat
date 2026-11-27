@@ -3548,6 +3548,7 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 				FReadyVerificationMacs.insert(pendingIt.key());
 		}
 		FDeviceKeyQueries.remove(userId);
+		retryPendingOlmRoomKeyEvents(userId);
 		emitRosterSnapshot();
 	}
 	} else if (type == "keys_claim") {
@@ -4298,6 +4299,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 		QString toDeviceType = toDeviceEvent.value(QStringLiteral("type")).toString();
 		QJsonObject content = toDeviceEvent.value(QStringLiteral("content")).toObject();
 		QString toDeviceSender = toDeviceEvent.value(QStringLiteral("sender")).toString();
+		QString toDeviceOlmSenderKey;
 		QString decryptedSenderEd25519;
 		QString decryptedSenderDeviceId;
 		if (toDeviceType == QStringLiteral("m.secret.request")) {
@@ -4333,6 +4335,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			}
 			const QString sender = toDeviceEvent.value(QStringLiteral("sender")).toString();
 			const QString senderKey = content.value(QStringLiteral("sender_key")).toString();
+			toDeviceOlmSenderKey = senderKey;
 			const QJsonObject ciphertexts = content.value(QStringLiteral("ciphertext")).toObject();
 			qWarning() << "[Matrix-E2EE] received Olm to-device event:" << sender
 				<< "ciphertext_entries:" << ciphertexts.size();
@@ -4432,6 +4435,28 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			if (!senderDeviceKnown) {
 				if (sender != FUserId) {
 					qWarning() << "[Matrix-E2EE] rejected Olm payload from unknown sender device:" << sender;
+					const QString innerType = decryptedEvent.value(QStringLiteral("type")).toString();
+					if (innerType == QStringLiteral("m.room_key") ||
+						innerType == QStringLiteral("m.forwarded_room_key")) {
+						QJsonArray &pending = FPendingOlmRoomKeyEvents[sender];
+						const QString ciphertextIdentity = QString::fromLatin1(QCryptographicHash::hash(
+							body, QCryptographicHash::Sha256).toHex());
+					bool alreadyPending = false;
+					for (const QJsonValue &pendingValue : std::as_const(pending))
+						alreadyPending = alreadyPending || pendingValue.toObject()
+							.value(QStringLiteral("ciphertext_hash")).toString() == ciphertextIdentity;
+					if (!alreadyPending && pending.size() < 256)
+						pending.append(QJsonObject{
+							{QStringLiteral("ciphertext_hash"), ciphertextIdentity},
+							{QStringLiteral("sender_key"), senderKey},
+							{QStringLiteral("sender_ed25519"), senderEd25519},
+							{QStringLiteral("olm_sender_key"), senderKey},
+							{QStringLiteral("ciphertext"), QString::fromUtf8(body)},
+							{QStringLiteral("message_type"), messageType},
+							{QStringLiteral("decrypted_payload"), decryptedEvent}});
+					else if (!alreadyPending)
+						qWarning() << "[Matrix-E2EE] pending sender-device binding queue is full:" << sender;
+				}
 					queryDeviceKeys(sender);
 					continue;
 				}
@@ -5060,7 +5085,12 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			continue;
 		const QString sessionId = content.value(QStringLiteral("session_id")).toString();
 		const QString roomId = content.value(QStringLiteral("room_id")).toString();
-		const QString senderKey = content.value(QStringLiteral("sender_key")).toString();
+		QString senderKey = content.value(QStringLiteral("sender_key")).toString();
+		// Matrix m.room_key omits sender_key; its Olm wrapper identifies the
+		// device that sent this Megolm session key. Forwarded keys carry the
+		// original Megolm sender_key inside their own content and are unchanged.
+		if (senderKey.isEmpty())
+			senderKey = toDeviceOlmSenderKey;
 		const QString sessionKey = content.value(QStringLiteral("session_key")).toString();
 		const QString senderClaimedEd25519 = decryptedSenderEd25519;
 		if (sessionId.isEmpty() || roomId.isEmpty() || senderKey.isEmpty() || sessionKey.isEmpty())
@@ -5080,7 +5110,6 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			cancelMissingRoomKeyRequest(roomId, senderKey, sessionId);
 		}
 	}
-
 
 	// Parse presence from top-level presence.events once (outside room loop)
 	const QJsonObject presence = obj.value("presence").toObject();
@@ -5793,6 +5822,136 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 		if (!FAccesToken.isEmpty() && !FSyncInFlight)
 			sync();
 	});
+}
+
+void MatrixNetwork::retryPendingOlmRoomKeyEvents(const QString &userId)
+{
+	if (userId.isEmpty() || !FPendingOlmRoomKeyEvents.contains(userId))
+		return;
+	const QJsonArray pending = FPendingOlmRoomKeyEvents.value(userId);
+	QJsonArray retryLater;
+	QMap<QString, QByteArray> devices;
+	runDatabase([&](MatrixDatabase &database) {
+		devices = database.loadDeviceKeysForUser(userId);
+	});
+	for (const QJsonValue &pendingValue : pending) {
+		const QJsonObject item = pendingValue.toObject();
+		const QString senderKey = item.value(QStringLiteral("sender_key")).toString();
+		const QString senderEd25519 = item.value(QStringLiteral("sender_ed25519")).toString();
+		const QString olmSenderKey = item.value(QStringLiteral("olm_sender_key")).toString();
+		QString deviceId;
+		for (auto deviceIt = devices.constBegin(); deviceIt != devices.constEnd(); ++deviceIt) {
+			const QJsonObject keys = QJsonDocument::fromJson(deviceIt.value()).object()
+				.value(QStringLiteral("keys")).toObject();
+			const QString curve = keys.value(QStringLiteral("curve25519:%1").arg(deviceIt.key())).toString();
+			const QString ed = keys.value(QStringLiteral("ed25519:%1").arg(deviceIt.key())).toString();
+			const QString legacyCurve = keys.value(QStringLiteral("curve25519:%1:%2").arg(userId, deviceIt.key())).toString();
+			const QString legacyEd = keys.value(QStringLiteral("ed25519:%1:%2").arg(userId, deviceIt.key())).toString();
+			if ((curve == senderKey || legacyCurve == senderKey) &&
+				(ed == senderEd25519 || legacyEd == senderEd25519)) {
+				deviceId = deviceIt.key();
+				break;
+			}
+		}
+		if (deviceId.isEmpty()) {
+			qWarning() << "[Matrix-E2EE] cached Olm room key still has no matching sender device:" << userId;
+			retryLater.append(pendingValue);
+			continue;
+		}
+		bool sessionBound = false;
+		runDatabase([&](MatrixDatabase &database) {
+			sessionBound = FOlmCrypto.bindOlmSessionToDevice(database, userId, senderKey, deviceId);
+		});
+		if (!sessionBound) {
+			// The authenticated PRE_KEY may already have been consumed and its
+			// Olm session can be absent from the active cache after the key query.
+			// A signed curve+ed device match plus the recipient-bound plaintext
+			// below is sufficient to import its Megolm key; don't lose the room key
+			// merely because the optional session re-keying step could not persist.
+			qWarning() << "[Matrix-E2EE] proceeding with verified room-key payload despite missing Olm session rebind:"
+				<< userId << deviceId;
+		}
+		// PRE_KEY was consumed while creating the inbound session; validate its
+		// retained plaintext now that the sender device is bound.
+		const QJsonObject decryptedEvent = item.value(QStringLiteral("decrypted_payload")).toObject();
+		if (decryptedEvent.value(QStringLiteral("recipient")).toString() != FUserId ||
+			decryptedEvent.value(QStringLiteral("sender")).toString() != userId ||
+			decryptedEvent.value(QStringLiteral("keys")).toObject()
+				.value(QStringLiteral("ed25519")).toString() != senderEd25519) {
+			qWarning() << "[Matrix-E2EE] queued Olm payload no longer matches bound identities:" << userId
+				<< deviceId;
+			retryLater.append(pendingValue);
+			continue;
+		}
+		const QString eventType = decryptedEvent.value(QStringLiteral("type")).toString();
+		const QJsonObject content = decryptedEvent.value(QStringLiteral("content")).toObject();
+		if (eventType != QStringLiteral("m.room_key") &&
+			eventType != QStringLiteral("m.forwarded_room_key")) {
+			retryLater.append(pendingValue);
+			continue;
+		}
+		const QString algorithm = content.value(QStringLiteral("algorithm")).toString();
+		const QString sessionId = content.value(QStringLiteral("session_id")).toString();
+		const QString roomId = content.value(QStringLiteral("room_id")).toString();
+		const QString sessionKey = content.value(QStringLiteral("session_key")).toString();
+		QString roomSenderKey = content.value(QStringLiteral("sender_key")).toString();
+		if (roomSenderKey.isEmpty() && eventType == QStringLiteral("m.room_key"))
+			roomSenderKey = olmSenderKey;
+		if (algorithm != QStringLiteral("m.megolm.v1.aes-sha2") || sessionId.isEmpty() ||
+			roomId.isEmpty() || sessionKey.isEmpty() || roomSenderKey.isEmpty()) {
+			retryLater.append(pendingValue);
+			continue;
+		}
+		if (eventType == QStringLiteral("m.forwarded_room_key")) {
+			const auto roomIt = FRooms.constFind(roomId);
+			bool senderJoined = userId == FUserId;
+			if (!senderJoined && roomIt != FRooms.constEnd())
+				for (const ProtocolRosterEntry &member : roomIt->members)
+					if (member.isValid && member.id == userId) {
+						senderJoined = true;
+						break;
+					}
+			if (!senderJoined) {
+				qWarning() << "[Matrix-E2EE] deferred forwarded key sender is not a known room member:"
+					<< userId << roomId;
+				retryLater.append(pendingValue);
+				continue;
+			}
+		}
+		QByteArray sessionPickle;
+		const bool sessionPrepared = eventType == QStringLiteral("m.room_key")
+			? FOlmCrypto.prepareMegolmSession(sessionId, sessionKey.toUtf8(), sessionPickle)
+			: FOlmCrypto.prepareExportedMegolmSession(sessionId, sessionKey.toUtf8(), sessionPickle);
+		bool sessionSaved = false;
+		if (sessionPrepared)
+			runDatabase([&](MatrixDatabase &database) {
+				sessionSaved = database.saveMegolmSession(sessionId, roomId, roomSenderKey,
+					sessionPickle, senderEd25519, QString::fromUtf8(
+						QJsonDocument(QJsonArray{senderKey}).toJson(QJsonDocument::Compact)));
+			});
+		qWarning() << "[Matrix-E2EE] delayed room-key retry result:"
+			<< "device_matched:" << !deviceId.isEmpty()
+			<< "session_bound:" << sessionBound
+			<< "payload_identity_valid:" <<
+				(decryptedEvent.value(QStringLiteral("recipient")).toString() == FUserId &&
+				 decryptedEvent.value(QStringLiteral("sender")).toString() == userId &&
+				 decryptedEvent.value(QStringLiteral("keys")).toObject()
+					.value(QStringLiteral("ed25519")).toString() == senderEd25519)
+			<< "event_type:" << eventType
+			<< "content_valid:" << (!sessionId.isEmpty() && !roomId.isEmpty() &&
+				!sessionKey.isEmpty() && !roomSenderKey.isEmpty())
+			<< "session_prepared:" << sessionPrepared
+			<< "session_saved:" << sessionSaved;
+		if (sessionSaved) {
+			retryPendingEncryptedEvents(roomId, sessionId);
+			cancelMissingRoomKeyRequest(roomId, roomSenderKey, sessionId);
+		} else
+			retryLater.append(pendingValue);
+	}
+	if (retryLater.isEmpty())
+		FPendingOlmRoomKeyEvents.remove(userId);
+	else
+		FPendingOlmRoomKeyEvents.insert(userId, retryLater);
 }
 
 void MatrixNetwork::dispatchSyncEventBatch(const QList<MatrixTextEvent> &events)

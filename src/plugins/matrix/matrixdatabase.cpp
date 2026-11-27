@@ -1992,6 +1992,25 @@ bool MatrixDatabase::saveOlmSession(const QString &userId, const QString &device
     return query.exec();
 }
 
+bool MatrixDatabase::bindOlmSessionDevice(const QString &userId, const QString &oldDeviceKey,
+                                          const QString &deviceId, const QString &sessionId,
+                                          const QByteArray &pickle)
+{
+    if (userId.isEmpty() || oldDeviceKey.isEmpty() || deviceId.isEmpty() ||
+        sessionId.isEmpty() || pickle.isEmpty())
+        return false;
+    QSqlQuery query(FDatabase);
+    query.prepare(QStringLiteral(
+        "UPDATE olm_sessions_v2 SET device_id = :device_id, pickle = :pickle "
+        "WHERE user_id = :user_id AND device_id = :old_device_key AND session_id = :session_id"));
+    query.bindValue(QStringLiteral(":device_id"), deviceId);
+    query.bindValue(QStringLiteral(":pickle"), pickle);
+    query.bindValue(QStringLiteral(":user_id"), userId);
+    query.bindValue(QStringLiteral(":old_device_key"), oldDeviceKey);
+    query.bindValue(QStringLiteral(":session_id"), sessionId);
+    return query.exec() && query.numRowsAffected() == 1;
+}
+
 bool MatrixDatabase::loadOlmSession(const QString &userId, const QString &deviceId,
                                     QString &sessionId, QByteArray &pickle) const
 {

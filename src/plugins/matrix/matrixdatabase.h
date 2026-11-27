@@ -212,6 +212,9 @@ public:
                          const QString &identityKey, const QString &trustState);
     bool saveOlmSession(const QString &userId, const QString &deviceId,
                         const QString &sessionId, const QByteArray &pickle);
+    bool bindOlmSessionDevice(const QString &userId, const QString &oldDeviceKey,
+                              const QString &deviceId, const QString &sessionId,
+                              const QByteArray &pickle);
     bool loadOlmSession(const QString &userId, const QString &deviceId,
                         QString &sessionId, QByteArray &pickle) const;
     bool clearOlmSessionsForUser(const QString &userId);
