@@ -5459,29 +5459,19 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 				if (decryptResult.succeeded()) {
 					bool replayDetected = false;
 					const QString eventId = event.value(QStringLiteral("event_id")).toString();
-					bool messageIndexSaved = false;
+					bool decryptedEventPersisted = false;
 					runDatabase([&](MatrixDatabase &database) {
-						messageIndexSaved = database.checkAndSaveMegolmMessageIndex(
-							eventContent.value(QStringLiteral("session_id")).toString(),
-							decryptResult.messageIndex, eventId, replayDetected);
-				});
-					if (!messageIndexSaved) {
+						decryptedEventPersisted = database.persistDecryptedMegolmEvent(
+							megolmSessionId, decryptResult.messageIndex, eventId, storedRoomId,
+							storedSenderKey, decryptResult.updatedSessionPickle, replayDetected);
+					});
+					if (!decryptedEventPersisted) {
 						decryptResult.status = QStringLiteral("failed");
-						decryptResult.error = QStringLiteral("message_index_persistence_failed");
+						decryptResult.error = QStringLiteral("decrypted_event_persistence_failed");
 					} else if (replayDetected) {
 						decryptResult.status = QStringLiteral("replay");
 						decryptResult.error = QStringLiteral("message_index_event_conflict");
 						decryptResult.plaintext.clear();
-					} else {
-						bool sessionSaved = false;
-						runDatabase([&](MatrixDatabase &database) {
-							sessionSaved = FOlmCrypto.persistMegolmSession(database, megolmSessionId,
-								storedRoomId, storedSenderKey);
-						});
-						if (!sessionSaved) {
-							decryptResult.status = QStringLiteral("failed");
-							decryptResult.error = QStringLiteral("session_persistence_failed");
-						}
 					}
 				}
 				const QByteArray plaintext = decryptResult.plaintext;

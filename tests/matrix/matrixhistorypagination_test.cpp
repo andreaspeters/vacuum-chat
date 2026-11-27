@@ -411,6 +411,51 @@ int runPendingEncryptedEventQueryTest()
     return 0;
 }
 
+int runDecryptedMegolmPersistenceTest()
+{
+    QTemporaryDir profileDirectory;
+    if (!profileDirectory.isValid())
+        return fail("could not create temporary Megolm profile directory");
+
+    MatrixDatabase database;
+    database.setProfileDirectory(profileDirectory.path());
+    if (!database.openForAccount(QStringLiteral("https://example.org"),
+            QStringLiteral("@test:example.org")))
+        return fail("could not open temporary Megolm database");
+
+    const QString sessionId = QStringLiteral("atomic-session");
+    const QString roomId = QStringLiteral("!atomic:example.org");
+    const QString senderKey = QStringLiteral("atomic-sender-key");
+    const QByteArray initialPickle = QByteArrayLiteral("initial-session-pickle");
+    const QByteArray advancedPickle = QByteArrayLiteral("advanced-session-pickle");
+    if (!database.saveMegolmSession(sessionId, roomId, senderKey, initialPickle))
+        return fail("could not seed an inbound Megolm session");
+
+    bool replayDetected = true;
+    if (!database.persistDecryptedMegolmEvent(sessionId, 7, QStringLiteral("$event-7"),
+            roomId, senderKey, advancedPickle, replayDetected) || replayDetected)
+        return fail("first decrypted event must atomically persist its index and session pickle");
+
+    QString storedRoomId;
+    QString storedSenderKey;
+    QByteArray storedPickle;
+    if (!database.loadMegolmSession(sessionId, storedRoomId, storedSenderKey, storedPickle) ||
+        storedRoomId != roomId || storedSenderKey != senderKey || storedPickle != advancedPickle)
+        return fail("decrypted event persistence must store the advanced session pickle");
+
+    replayDetected = false;
+    if (!database.persistDecryptedMegolmEvent(sessionId, 7, QStringLiteral("$different-event"),
+            roomId, senderKey, QByteArrayLiteral("must-not-replace-session-pickle"), replayDetected) ||
+        !replayDetected)
+        return fail("a different event reusing a Megolm message index must be detected as replay");
+    if (!database.loadMegolmSession(sessionId, storedRoomId, storedSenderKey, storedPickle) ||
+        storedPickle != advancedPickle)
+        return fail("replayed event must not replace the persisted session pickle");
+
+    database.close();
+    return 0;
+}
+
 namespace
 {
 bool check(bool condition, const char *message)
@@ -556,7 +601,9 @@ int main(int argc, char **argv)
     const int paginationResult = runHistoryPaginationTest();
     const int backfillResult = runHistoryBackfillTest();
     const int encryptedQueryResult = runPendingEncryptedEventQueryTest();
+    const int decryptedMegolmPersistenceResult = runDecryptedMegolmPersistenceTest();
     const int batchedDeviceKeysResult = runBatchedDeviceKeysTest();
     return backupResult == 0 && paginationResult == 0 && backfillResult == 0 &&
-        encryptedQueryResult == 0 && batchedDeviceKeysResult == 0 ? 0 : 1;
+        encryptedQueryResult == 0 && decryptedMegolmPersistenceResult == 0 &&
+        batchedDeviceKeysResult == 0 ? 0 : 1;
 }

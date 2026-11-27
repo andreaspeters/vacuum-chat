@@ -170,6 +170,10 @@ public:
                            QString &senderKey, QByteArray &pickle,
                            QString *claimedEd25519 = nullptr,
                            QString *forwardingChainJson = nullptr) const;
+    bool persistDecryptedMegolmEvent(const QString &sessionId, quint32 messageIndex,
+                                    const QString &eventId, const QString &roomId,
+                                    const QString &senderKey, const QByteArray &pickle,
+                                    bool &replayDetected);
     bool removeMegolmSession(const QString &sessionId);
     bool saveOutboundMegolmSession(const QString &roomId, const QString &sessionId,
                                    const QByteArray &pickle, qint64 createdAt = 0);

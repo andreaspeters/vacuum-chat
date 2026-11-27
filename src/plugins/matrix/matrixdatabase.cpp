@@ -1532,6 +1532,70 @@ bool MatrixDatabase::removeMegolmSession(const QString &sessionId)
     return query.exec();
 }
 
+bool MatrixDatabase::persistDecryptedMegolmEvent(const QString &sessionId, quint32 messageIndex,
+                                                 const QString &eventId, const QString &roomId,
+                                                 const QString &senderKey, const QByteArray &pickle,
+                                                 bool &replayDetected)
+{
+    replayDetected = false;
+    if (!FisOpen || !FDatabase.isOpen() || sessionId.isEmpty() || eventId.isEmpty() ||
+        roomId.isEmpty() || senderKey.isEmpty() || pickle.isEmpty())
+        return false;
+
+    QSqlQuery savepoint(FDatabase);
+    if (!savepoint.exec(QStringLiteral("SAVEPOINT persist_decrypted_megolm_event")))
+        return false;
+    const auto rollbackSavepoint = [this]() {
+        QSqlQuery rollback(FDatabase);
+        if (!rollback.exec(QStringLiteral("ROLLBACK TO SAVEPOINT persist_decrypted_megolm_event")))
+            return false;
+        QSqlQuery release(FDatabase);
+        return release.exec(QStringLiteral("RELEASE SAVEPOINT persist_decrypted_megolm_event"));
+    };
+
+    QSqlQuery lookup(FDatabase);
+    lookup.prepare(QStringLiteral(
+        "SELECT event_id FROM olm_megolm_message_indices "
+        "WHERE session_id = :session_id AND message_index = :message_index"));
+    lookup.bindValue(QStringLiteral(":session_id"), sessionId);
+    lookup.bindValue(QStringLiteral(":message_index"), messageIndex);
+    if (!lookup.exec()) {
+        rollbackSavepoint();
+        return false;
+    }
+    if (lookup.next()) {
+        replayDetected = lookup.value(0).toString() != eventId;
+        if (replayDetected) {
+            QSqlQuery release(FDatabase);
+            return release.exec(QStringLiteral("RELEASE SAVEPOINT persist_decrypted_megolm_event"));
+        }
+    } else {
+        QSqlQuery insertIndex(FDatabase);
+        insertIndex.prepare(QStringLiteral(
+            "INSERT INTO olm_megolm_message_indices "
+            "(session_id, message_index, event_id) VALUES "
+            "(:session_id, :message_index, :event_id)"));
+        insertIndex.bindValue(QStringLiteral(":session_id"), sessionId);
+        insertIndex.bindValue(QStringLiteral(":message_index"), messageIndex);
+        insertIndex.bindValue(QStringLiteral(":event_id"), eventId);
+        if (!insertIndex.exec()) {
+            rollbackSavepoint();
+            return false;
+        }
+    }
+
+    if (!saveMegolmSession(sessionId, roomId, senderKey, pickle)) {
+        rollbackSavepoint();
+        return false;
+    }
+    QSqlQuery release(FDatabase);
+    if (!release.exec(QStringLiteral("RELEASE SAVEPOINT persist_decrypted_megolm_event"))) {
+        rollbackSavepoint();
+        return false;
+    }
+    return true;
+}
+
 bool MatrixDatabase::saveOutboundMegolmSession(const QString &roomId, const QString &sessionId,
                                                const QByteArray &pickle, qint64 createdAt)
 {
