@@ -1022,6 +1022,11 @@ void MeshCoreProtocol::handlePacket(const QByteArray &payload)
 
     const QByteArray senderPrefix = QByteArray::fromStdString(
         incomingText.senderPrefixHex).toLower();
+    if (!incomingText.isChannel && !currentPublicKeyHex.isEmpty() &&
+        senderPrefix == currentPublicKeyHex.left(12).toLatin1().toLower()) {
+        requestNextMessage();
+        return;
+    }
     QString conversationId;
     QString sender;
     if (incomingText.isChannel) {
@@ -1054,6 +1059,13 @@ void MeshCoreProtocol::handlePacket(const QByteArray &payload)
     QString bodyAfterSplit;
     if (incomingText.isChannel) {
         bodyAfterSplit = extractSenderFromChannelText(body, senderName);
+        const QByteArray wireText = body.toUtf8();
+        const QString correlationId = outgoingChannelCorrelationKey(
+            incomingText.channelIndex, incomingText.senderTimestamp, wireText);
+        if (outgoingChannelCorrelations.contains(correlationId)) {
+            requestNextMessage();
+            return;
+        }
     } else {
         bodyAfterSplit = body;
     }
@@ -1376,10 +1388,8 @@ bool MeshCoreProtocol::sendGroupMessage(const QString &channelName, const QStrin
     if (!indexOk || channelIndex >= 8)
         return false;
 
-    const QByteArray wireText = localNodeName.isEmpty()
-        ? QByteArray() : (localNodeName + QStringLiteral(": ") + message).toUtf8();
     const QByteArray plainText = message.toUtf8();
-    if (plainText.size() > 133 || (wireText.isEmpty() ? plainText.size() : wireText.size()) > 155)
+    if (plainText.size() > 133)
         return false;
     const std::uint32_t sentAt = static_cast<std::uint32_t>(QDateTime::currentSecsSinceEpoch());
     const std::vector<std::uint8_t> encoded = MeshCoreCompanionCodec::encodeChannelTextCommand(
@@ -1399,24 +1409,25 @@ bool MeshCoreProtocol::sendGroupMessage(const QString &channelName, const QStrin
     metadata.insert(QStringLiteral("delivery_status"), QStringLiteral("sending"));
     localEcho.setMetadata(metadata);
 
+    const QByteArray command(reinterpret_cast<const char *>(encoded.data()),
+                             static_cast<int>(encoded.size()));
+
+    const QByteArray correlationText = localNodeName.isEmpty()
+        ? plainText : (localNodeName + QStringLiteral(": ") + message).toUtf8();
+    const std::string outgoingWireText(correlationText.constData(),
+        static_cast<std::size_t>(correlationText.size()));
     const QByteArray key = selectedChannel->secret;
     if (key.size() != 16)
         return false;
-    const QByteArray encodedText = wireText.isEmpty() ? plainText : wireText;
-    const std::string outgoingWireText(encodedText.constData(),
-        static_cast<std::size_t>(encodedText.size()));
     std::vector<std::uint8_t> grpPayload;
     if (!MeshCoreCompanionCodec::encodeChannelTextPayload(
             toBytes(key), sentAt, outgoingWireText, 0, grpPayload))
         return false;
     QByteArray rawPacket;
-    rawPacket.append(static_cast<char>(0x15)); // PAYLOAD_TYPE_GRP_TXT, ROUTE_TYPE_FLOOD
+    rawPacket.append(static_cast<char>(0x15));
     rawPacket.append(static_cast<char>(0));
     rawPacket.append(reinterpret_cast<const char *>(grpPayload.data()),
                       static_cast<int>(grpPayload.size()));
-    const QByteArray command = encodeRawPacketCommand(rawPacket, 0);
-    if (command.isEmpty())
-        return false;
 
     QVariantMap deliveryMetadata = localEcho.metadata();
     deliveryMetadata.insert(QStringLiteral("delivery_send_accepted"), true);
@@ -1437,7 +1448,6 @@ bool MeshCoreProtocol::sendGroupMessage(const QString &channelName, const QStrin
         return false;
     }
 
-    const QByteArray correlationText = wireText.isEmpty() ? plainText : wireText;
     const QString correlationId = outgoingChannelCorrelationKey(
         static_cast<quint8>(channelIndex), sentAt, correlationText);
     const QByteArray statusCorrelation = QByteArray::number(channelIndex) + QChar('\n').toLatin1() +

@@ -471,7 +471,8 @@ int main(int argc, char *argv[])
     QByteArray selfInfo(58, '\0');
     selfInfo[0] = static_cast<char>(0x05);
     for (int i = 0; i < 32; ++i)
-        selfInfo[4 + i] = static_cast<char>(i);
+        selfInfo[4 + i] = static_cast<char>(0x80 + i);
+    selfInfo.append("Node");
     transport->receivePacket(selfInfo);
     if (transport->sentPayloads.size() != 2 ||
         transport->sentPayloads.constLast() != QByteArray::fromHex("1603")) {
@@ -589,6 +590,18 @@ int main(int argc, char *argv[])
         std::cerr << "persisted direct message history did not round-trip\n";
         return 1;
     }
+    QByteArray ownDirectEcho = incomingDirectMessage;
+    ownDirectEcho.replace(1, 6, QByteArray::fromHex("808182838485"));
+    ownDirectEcho.replace(9, 4, QByteArray::fromHex("2a090000"));
+    ownDirectEcho.replace(13, ownDirectEcho.size() - 13, QByteArray("Own direct echo"));
+    const int storedBeforeOwnDirectEcho = storedMessageCount(historyDirectory);
+    transport->receivePacket(ownDirectEcho);
+    if (messagesReceivedCount != 1 ||
+        storedMessageCount(historyDirectory) != storedBeforeOwnDirectEcho ||
+        transport->sentPayloads.constLast() != QByteArray(1, static_cast<char>(0x0a))) {
+        std::cerr << "own direct echo was displayed or persisted as incoming\n";
+        return 1;
+    }
     transport->receivePacket(incomingChannelData);
     if (messagesReceivedCount != 1 ||
         transport->sentPayloads.constLast() != QByteArray(1, static_cast<char>(0x0a))) {
@@ -624,7 +637,7 @@ int main(int argc, char *argv[])
     }
 
     const QString expectedPublicKey = QStringLiteral(
-        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
     if (protocol.localPublicKeyHex() != expectedPublicKey) {
         std::cerr << "SELF_INFO public key was not exposed exactly\n";
         return 1;
@@ -990,10 +1003,9 @@ int main(int argc, char *argv[])
         return 1;
     }
     const QByteArray roomCommand = transport->sentPayloads.constLast();
-    if (roomCommand.size() < 2 + 6 ||
-        roomCommand.left(2) != QByteArray::fromHex("4100") ||
-        static_cast<quint8>(roomCommand.at(2)) != 0x15 ||
-        roomCommand.at(3) != 0 ||
+    if (roomCommand.size() != 7 + outgoingRoomText.toUtf8().size() ||
+        roomCommand.left(3) != QByteArray::fromHex("030000") ||
+        roomCommand.mid(7) != outgoingRoomText.toUtf8() ||
         lastReceivedMessage.direction() != BasicMessage::Outgoing ||
         lastReceivedMessage.conversationId() != QStringLiteral("channel:0") ||
         lastReceivedMessage.body() != outgoingRoomText) {
@@ -1001,12 +1013,48 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    const QByteArray sentRawPacket = roomCommand.mid(2);
-    if (sentRawPacket.size() < 3 || static_cast<quint8>(sentRawPacket.at(0)) != 0x15 ||
-        sentRawPacket.at(1) != 0) {
-        std::cerr << "outgoing raw room packet fixture has invalid framing\n";
+    QByteArray ownChannelEcho;
+    ownChannelEcho.append(static_cast<char>(0x08));
+    ownChannelEcho.append(static_cast<char>(0));
+    ownChannelEcho.append(static_cast<char>(0xff));
+    ownChannelEcho.append(static_cast<char>(0x00));
+    ownChannelEcho.append(roomCommand.mid(3, 4));
+    ownChannelEcho.append("Node: ");
+    ownChannelEcho.append(outgoingRoomText.toUtf8());
+    const int messagesBeforeOwnChannelEcho = messagesReceivedCount;
+    const int storedBeforeOwnChannelEcho = storedMessageCount(historyDirectory);
+    transport->receivePacket(QByteArray(1, static_cast<char>(0x83)));
+    transport->receivePacket(ownChannelEcho);
+    if (messagesReceivedCount != messagesBeforeOwnChannelEcho ||
+        storedMessageCount(historyDirectory) != storedBeforeOwnChannelEcho ||
+        transport->sentPayloads.constLast() != QByteArray(1, static_cast<char>(0x0a))) {
+        std::cerr << "own channel echo was displayed or persisted as incoming\n";
         return 1;
     }
+    transport->receivePacket(QByteArray(1, static_cast<char>(0x0a)));
+
+    const QByteArray onAirText = QByteArrayLiteral("Node: ") + outgoingRoomText.toUtf8();
+    std::vector<std::uint8_t> echoPayloadBytes;
+    std::vector<std::uint8_t> testChannelSecret(16);
+    for (int index = 0; index < 16; ++index)
+        testChannelSecret[static_cast<std::size_t>(index)] =
+            static_cast<std::uint8_t>(0xa0 + index);
+    const quint32 roomTimestamp = static_cast<quint32>(
+        static_cast<quint8>(roomCommand.at(3))) |
+        (static_cast<quint32>(static_cast<quint8>(roomCommand.at(4))) << 8) |
+        (static_cast<quint32>(static_cast<quint8>(roomCommand.at(5))) << 16) |
+        (static_cast<quint32>(static_cast<quint8>(roomCommand.at(6))) << 24);
+    if (!MeshCoreCompanionCodec::encodeChannelTextPayload(testChannelSecret, roomTimestamp,
+            std::string(onAirText.constData(), static_cast<std::size_t>(onAirText.size())),
+            0, echoPayloadBytes)) {
+        std::cerr << "could not encode channel RX echo fixture\n";
+        return 1;
+    }
+    QByteArray sentRawPacket;
+    sentRawPacket.append(static_cast<char>(0x15));
+    sentRawPacket.append(static_cast<char>(0));
+    sentRawPacket.append(reinterpret_cast<const char *>(echoPayloadBytes.data()),
+                         static_cast<int>(echoPayloadBytes.size()));
     QByteArray roomEchoPacket;
     roomEchoPacket.append(sentRawPacket.at(0));
     roomEchoPacket.append(static_cast<char>(0x01)); // flood route, one-byte hashes
@@ -1263,9 +1311,8 @@ int main(int argc, char *argv[])
     if (!genericMessaging->sendMessage(interfaceRoomMessage) || interfaceMessageCount != 2 ||
         lastInterfaceMessage.conversationId() != QStringLiteral("channel:0") ||
         lastInterfaceMessage.body() != interfaceRoomText ||
-        interfaceTransport->sentPayloads.constLast().left(2) != QByteArray::fromHex("4100") ||
-        static_cast<quint8>(interfaceTransport->sentPayloads.constLast().at(2)) != 0x15 ||
-        interfaceTransport->sentPayloads.constLast().at(3) != 0 ||
+        interfaceTransport->sentPayloads.constLast().left(3) != QByteArray::fromHex("030000") ||
+        interfaceTransport->sentPayloads.constLast().mid(7) != interfaceRoomText.toUtf8() ||
         genericMessaging->conversationDisplayName(QStringLiteral("channel:0")) !=
             QStringLiteral("Operations")) {
         std::cerr << "room message did not traverse IProtocolMessaging to the transport\n";

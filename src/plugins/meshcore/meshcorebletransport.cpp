@@ -177,6 +177,12 @@ void MeshCoreBleTransport::onControllerDisconnected()
 {
     if (!m_lifecycle.acceptsControllerCallbacks())
         return;
+    qWarning() << "[MC-BLE] controller disconnected; connected" << m_isConnected
+               << "controller state" << (m_controller ? m_controller->state() : -1)
+               << "controller error" << (m_controller ? m_controller->error() : -1)
+               << "error text" << (m_controller ? m_controller->errorString() : QString())
+               << "MTU" << (m_controller ? m_controller->mtu() : 0)
+               << "pending writes" << m_pendingWrites.size();
     if (m_isConnected)
         cleanup();
     else
@@ -255,8 +261,15 @@ void MeshCoreBleTransport::onServiceError(QLowEnergyService::ServiceError error)
 {
     if (!m_lifecycle.acceptsControllerCallbacks())
         return;
-    if (error != QLowEnergyService::NoError)
+    if (error != QLowEnergyService::NoError) {
+        qWarning() << "[MC-BLE] GATT service error" << static_cast<int>(error)
+                   << "controller state" << (m_controller ? m_controller->state() : -1)
+                   << "controller error" << (m_controller ? m_controller->error() : -1)
+                   << "MTU" << (m_controller ? m_controller->mtu() : 0)
+                   << "write in progress" << m_writeInProgress
+                   << "pending writes" << m_pendingWrites.size();
         fail(tr("MeshCore GATT service operation failed (%1)").arg(static_cast<int>(error)));
+    }
 }
 
 void MeshCoreBleTransport::setupCharacteristics()
@@ -347,6 +360,9 @@ void MeshCoreBleTransport::processNextWrite()
     if (!isConnected() || m_writeInProgress || m_pendingWrites.isEmpty())
         return;
 
+    qWarning() << "[MC-BLE] write begin; payload bytes" << m_pendingWrites.head().size()
+               << "command" << static_cast<quint8>(m_pendingWrites.head().at(0))
+               << "MTU" << (m_controller ? m_controller->mtu() : 0);
     m_writeInProgress = true;
     m_service->writeCharacteristic(m_rxCharacteristic, m_pendingWrites.head(),
                                    QLowEnergyService::WriteWithResponse);
