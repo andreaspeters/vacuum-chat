@@ -34,6 +34,8 @@
 #include <QElapsedTimer>
 #include <QTimer>
 #include <QPointer>
+#include <QHash>
+#include <QSet>
 
 #include <QCryptographicHash>
 #include <QStandardPaths>
@@ -42,8 +44,8 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QRegularExpression>
-#include <QHash>
 #include <QVariant>
+#include <QHash>
 #include <algorithm>
 
 static QString matrixAvatarCachePath(const QString &profileDirectory, const QString &mxcUrl);
@@ -1241,7 +1243,7 @@ void Matrix::onAccountHidden(IAccount *AAccount)
 		if (FInitialSyncWindow)
 			FInitialSyncWindow->close();
 		FMatrixAccount = nullptr;
-		emit protocolRosterChanged();
+		scheduleProtocolRosterChanged();
 	}
 }
 
@@ -1286,7 +1288,7 @@ void Matrix::onCachedRoomsLoaded(const QList<MatrixCachedRoom> &rooms)
 	if (FMatrixNetwork && !knownRoomTypes.isEmpty())
 		QMetaObject::invokeMethod(FMatrixNetwork, "setKnownRoomTypes", Qt::QueuedConnection,
 			Q_ARG(QVariantMap, knownRoomTypes));
-	emit protocolRosterChanged();
+	scheduleProtocolRosterChanged();
 }
 
 void Matrix::onCachedRoomsLoadFailed(const QString &error)
@@ -1414,7 +1416,7 @@ void Matrix::onLoginSuccess(const QString &AUserId, const QString &AAccessToken,
 	FMetadataRefreshPolicy.clear();
 	Q_UNUSED(AAccessToken);
 	if (!FProtocolRooms.isEmpty())
-		emit protocolRosterChanged();
+		scheduleProtocolRosterChanged();
 	if (FInitialSyncWindow)
 		FInitialSyncWindow->close();
 	if (FMatrixAccount)
@@ -1460,7 +1462,7 @@ void Matrix::onLoginSuccess(const QString &AUserId, const QString &AAccessToken,
 void Matrix::onInitialSyncCompleted()
 {
 	FNetworkInitialSyncComplete = true;
-	emit protocolRosterChanged();
+	scheduleProtocolRosterChanged();
 	if (FInitialSyncWindow)
 		FInitialSyncWindow->close();
 	requestDatabaseRoomsLoad();
@@ -2176,7 +2178,7 @@ void Matrix::onDisplayNameReceived(const QString &userId, const QString &display
 				changed = true;
 			}
 	if (changed) {
-		emit protocolRosterChanged();
+		scheduleProtocolRosterChanged();
 	}
 }
 
@@ -2186,7 +2188,7 @@ void Matrix::onRoomNameReceived(const QString &roomId, const QString &roomName)
 		if (room.id != roomId)
 			continue;
 		room.name = roomName.isEmpty() ? roomId : roomName;
-		emit protocolRosterChanged();
+		scheduleProtocolRosterChanged();
 		return;
 	}
 }
@@ -2327,7 +2329,7 @@ void Matrix::onAccountAvatarUpdateFinished(const QString &userId, bool success,
 					changed = true;
 				}
 		if (changed)
-			emit protocolRosterChanged();
+			scheduleProtocolRosterChanged();
 		return;
 	}
 	QWidget *parent = FRostersViewPlugin && FRostersViewPlugin->rostersView()
@@ -2555,25 +2557,35 @@ void Matrix::onRoomMetadataChanged(const ProtocolRoom &updatedRoom)
 		if (room.id == FActiveConversationId && !room.avatarUrl.isEmpty() &&
 			room.avatarUrl != previousAvatarUrl)
 			loadRoomAvatar(room.id);
-		emit protocolRosterChanged();
+		scheduleProtocolRosterChanged();
 		notifyPendingMemberActionObservers(room.id);
 		return;
 	}
+}
+
+void Matrix::scheduleProtocolRosterChanged()
+{
+	if (FRosterChangedScheduled)
+		return;
+	FRosterChangedScheduled = true;
+	QTimer::singleShot(0, this, [this]() {
+		FRosterChangedScheduled = false;
+		emit protocolRosterChanged();
+	});
 }
 
 void Matrix::onRosterChanged(const QList<ProtocolRoom> &rooms)
 {
 	if (rooms.isEmpty() && !FProtocolRooms.isEmpty())
 		return;
-	const QList<ProtocolRoom> previousRooms = FProtocolRooms;
+	QHash<QString, QString> previousRoomTypes;
+	for (const ProtocolRoom &room : FProtocolRooms)
+		if (!room.roomType.isEmpty())
+			previousRoomTypes.insert(room.id, room.roomType);
 	FProtocolRooms = rooms;
 	for (ProtocolRoom &room : FProtocolRooms) {
 		if (room.roomType.isEmpty())
-			for (const ProtocolRoom &cachedRoom : previousRooms)
-				if (cachedRoom.id == room.id && !cachedRoom.roomType.isEmpty()) {
-					room.roomType = cachedRoom.roomType;
-					break;
-				}
+			room.roomType = previousRoomTypes.value(room.id);
 		room.avatarKey = accountId() + QStringLiteral("\nroom\n") + room.id;
 	}
 	if (FMatrixNetwork)
@@ -2590,7 +2602,7 @@ void Matrix::onRosterChanged(const QList<ProtocolRoom> &rooms)
 	// item; its direct-chat presentation is derived from ProtocolRoom::isDirect.
 	// Do not expose the other member as a second roster item for the same room.
 
-	emit protocolRosterChanged();
+	scheduleProtocolRosterChanged();
 	const QStringList observedRooms = FPendingMemberActionObservers.keys();
 	for (const QString &roomId : observedRooms)
 		notifyPendingMemberActionObservers(roomId);

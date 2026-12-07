@@ -160,6 +160,11 @@ bool MatrixDatabase::createConnection()
 #endif
 	if (!pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL")))
 		qWarning() << "Could not set Matrix SQLite synchronous mode:" << pragma.lastError().text();
+	// The sync path re-reads a small set of E2EE pages many times per second.
+	// SQLite's default ~2 MB cache is smaller than that working set; 32 MB keeps
+	// it resident without adding a separate application-level cache.
+	if (!pragma.exec(QStringLiteral("PRAGMA cache_size=-32768")))
+		qWarning() << "Could not set Matrix SQLite cache size:" << pragma.lastError().text();
 
     return true;
 }
@@ -707,11 +712,17 @@ bool MatrixDatabase::updateTimelineEvents(const QList<MatrixTimelineEvent> &even
 bool MatrixDatabase::loadMegolmSessions(const QStringList &sessionIds,
                                        QMap<QString, QString> &roomIds,
                                        QMap<QString, QString> &senderKeys,
-                                       QMap<QString, QByteArray> &pickles)
+                                       QMap<QString, QByteArray> &pickles,
+                                       QMap<QString, QString> *claimedEd25519,
+                                       QMap<QString, QString> *forwardingChainJson)
 {
     roomIds.clear();
     senderKeys.clear();
     pickles.clear();
+    if (claimedEd25519)
+        claimedEd25519->clear();
+    if (forwardingChainJson)
+        forwardingChainJson->clear();
     if (!FisOpen || !FDatabase.isOpen())
         return false;
     QStringList uniqueIds;
@@ -733,7 +744,8 @@ bool MatrixDatabase::loadMegolmSessions(const QStringList &sessionIds,
         for (qsizetype index = 0; index < count; ++index)
             placeholders.append(QStringLiteral("?"));
         query.prepare(QStringLiteral(
-            "SELECT session_id, room_id, sender_key, pickle FROM olm_megolm_sessions "
+            "SELECT session_id, room_id, sender_key, pickle, sender_claimed_ed25519, "
+            "forwarding_curve25519_key_chain FROM olm_megolm_sessions "
             "WHERE session_id IN (%1)").arg(placeholders.join(QLatin1Char(','))));
         for (qsizetype index = 0; index < count; ++index)
             query.bindValue(index, uniqueIds.at(offset + index));
@@ -748,6 +760,10 @@ bool MatrixDatabase::loadMegolmSessions(const QStringList &sessionIds,
             roomIds.insert(storedId, query.value(1).toString());
             senderKeys.insert(storedId, query.value(2).toString());
             pickles.insert(storedId, query.value(3).toByteArray());
+            if (claimedEd25519)
+                claimedEd25519->insert(storedId, query.value(4).toString());
+            if (forwardingChainJson)
+                forwardingChainJson->insert(storedId, query.value(5).toString());
         }
         query.finish();
     }
@@ -1207,6 +1223,190 @@ bool MatrixDatabase::loadRoomTimelineBoundary(const QString &roomId, QString &pr
     return true;
 }
 
+bool MatrixDatabase::loadRoomTimelineBoundaries(const QStringList &roomIds,
+                                                QMap<QString, QString> &prevBatches,
+                                                QMap<QString, bool> &limited) const
+{
+    prevBatches.clear();
+    limited.clear();
+    if (!FisOpen || !FDatabase.isOpen() || roomIds.isEmpty())
+        return roomIds.isEmpty();
+    constexpr int idsPerQuery = 500;
+    QSqlQuery query(FDatabase);
+    for (int offset = 0; offset < roomIds.size(); offset += idsPerQuery) {
+        const QStringList chunk = roomIds.mid(offset, idsPerQuery);
+        QStringList placeholders;
+        for (int i = 0; i < chunk.size(); ++i)
+            placeholders.append(QStringLiteral("?"));
+        query.prepare(QStringLiteral(
+            "SELECT room_id, prev_batch, limited FROM rooms WHERE room_id IN (%1)")
+            .arg(placeholders.join(QLatin1Char(','))));
+        for (int i = 0; i < chunk.size(); ++i)
+            query.bindValue(i, chunk.at(i));
+        if (!query.exec())
+            return false;
+        while (query.next()) {
+            const QString storedRoomId = query.value(0).toString();
+            prevBatches.insert(storedRoomId, query.value(1).toString());
+            limited.insert(storedRoomId, query.value(2).toInt() != 0);
+        }
+        query.finish();
+    }
+    return true;
+}
+
+bool MatrixDatabase::saveRoomSyncMetadataBatch(const QList<MatrixRoomSyncMetadata> &rooms)
+{
+    if (rooms.isEmpty())
+        return true;
+    if (!FisOpen || !FDatabase.isOpen())
+        return false;
+    QSqlQuery savepoint(FDatabase);
+    if (!savepoint.exec(QStringLiteral("SAVEPOINT save_room_sync_metadata_batch")))
+        return false;
+    const auto rollbackAll = [this]() {
+        QSqlQuery rollback(FDatabase);
+        if (!rollback.exec(QStringLiteral(
+                "ROLLBACK TO SAVEPOINT save_room_sync_metadata_batch")))
+            return false;
+        QSqlQuery release(FDatabase);
+        return release.exec(QStringLiteral("RELEASE SAVEPOINT save_room_sync_metadata_batch"));
+    };
+
+    QSqlQuery roomState(FDatabase);
+    roomState.prepare(QStringLiteral(
+        "INSERT INTO rooms (room_id, name, topic, avatar_url, membership, is_direct, "
+        "is_encrypted, encryption_state_known, replacement_room_id, prev_batch, limited) "
+        "VALUES (:room_id, :name, :topic, :avatar_url, :membership, :is_direct, "
+        ":is_encrypted, :encryption_state_known, :replacement_room_id, :prev_batch, :limited) "
+        "ON CONFLICT(room_id) DO UPDATE SET "
+        "name=excluded.name, topic=excluded.topic, avatar_url=excluded.avatar_url, "
+        "membership=excluded.membership, is_direct=excluded.is_direct, "
+        "is_encrypted=excluded.is_encrypted, "
+        "encryption_state_known=excluded.encryption_state_known, "
+        "replacement_room_id=excluded.replacement_room_id, "
+        "prev_batch=excluded.prev_batch, limited=excluded.limited"));
+    QSqlQuery accountData(FDatabase);
+    accountData.prepare(QStringLiteral(
+        "INSERT INTO room_account_data (room_id, event_type, content_json) "
+        "VALUES (:room_id, :event_type, :content_json) "
+        "ON CONFLICT(room_id, event_type) DO UPDATE SET content_json=excluded.content_json"));
+
+    for (const MatrixRoomSyncMetadata &room : rooms) {
+        if (room.roomId.isEmpty())
+            continue;
+        roomState.bindValue(QStringLiteral(":room_id"), room.roomId);
+        roomState.bindValue(QStringLiteral(":name"), room.name);
+        roomState.bindValue(QStringLiteral(":topic"), room.topic);
+        roomState.bindValue(QStringLiteral(":avatar_url"), room.avatarUrl);
+        roomState.bindValue(QStringLiteral(":membership"), room.membership);
+        roomState.bindValue(QStringLiteral(":is_direct"), room.isDirect ? 1 : 0);
+        roomState.bindValue(QStringLiteral(":is_encrypted"), room.isEncrypted ? 1 : 0);
+        roomState.bindValue(QStringLiteral(":encryption_state_known"),
+                            room.encryptionStateKnown ? 1 : 0);
+        roomState.bindValue(QStringLiteral(":replacement_room_id"), room.replacementRoomId);
+        roomState.bindValue(QStringLiteral(":prev_batch"), room.prevBatch);
+        roomState.bindValue(QStringLiteral(":limited"), room.limited ? 1 : 0);
+        if (!roomState.exec()) {
+            rollbackAll();
+            return false;
+        }
+        for (auto it = room.accountData.constBegin(); it != room.accountData.constEnd(); ++it) {
+            accountData.bindValue(QStringLiteral(":room_id"), room.roomId);
+            accountData.bindValue(QStringLiteral(":event_type"), it.key());
+            accountData.bindValue(QStringLiteral(":content_json"), it.value());
+            if (!accountData.exec()) {
+                rollbackAll();
+                return false;
+            }
+        }
+    }
+    QSqlQuery release(FDatabase);
+    return release.exec(QStringLiteral("RELEASE SAVEPOINT save_room_sync_metadata_batch"));
+}
+
+bool MatrixDatabase::saveSyncStateBatch(const MatrixSyncStateBatch &batch)
+{
+    if (batch.roomTypes.isEmpty() && batch.members.isEmpty() && batch.receipts.isEmpty())
+        return true;
+    if (!FisOpen || !FDatabase.isOpen())
+        return false;
+
+    QSqlQuery savepoint(FDatabase);
+    if (!savepoint.exec(QStringLiteral("SAVEPOINT save_sync_state_batch")))
+        return false;
+    const auto rollbackAll = [this]() {
+        QSqlQuery rollback(FDatabase);
+        if (!rollback.exec(QStringLiteral("ROLLBACK TO SAVEPOINT save_sync_state_batch")))
+            return false;
+        QSqlQuery release(FDatabase);
+        return release.exec(QStringLiteral("RELEASE SAVEPOINT save_sync_state_batch"));
+    };
+
+    QSqlQuery roomType(FDatabase);
+    roomType.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO rooms (room_id, room_type, room_version) "
+        "VALUES (:room_id, :room_type, :room_version)"));
+    QSqlQuery contact(FDatabase);
+    contact.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO contacts (user_id, display_name, avatar_url) "
+        "VALUES (:user_id, :display_name, :avatar_url)"));
+    QSqlQuery member(FDatabase);
+    member.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO room_members "
+        "(room_id, user_id, membership, display_name, avatar_url, event_id) "
+        "VALUES (:room_id, :user_id, :membership, :display_name, :avatar_url, :event_id)"));
+    QSqlQuery memberHistory(FDatabase);
+    memberHistory.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO room_member_history "
+        "(room_id, user_id, membership, display_name, avatar_url, valid_from, event_id) "
+        "VALUES (:room_id, :user_id, :membership, :display_name, :avatar_url, :valid_from, :event_id)"));
+    QSqlQuery receipt(FDatabase);
+    receipt.prepare(QStringLiteral(
+        "INSERT INTO room_receipts (room_id, user_id, event_id, receipt_type, timestamp) "
+        "VALUES (:room_id, :user_id, :event_id, :receipt_type, :timestamp) "
+        "ON CONFLICT(room_id, user_id, receipt_type) DO UPDATE SET "
+        "event_id=excluded.event_id, timestamp=excluded.timestamp"));
+
+    for (const MatrixSyncRoomType &update : batch.roomTypes) {
+        roomType.bindValue(QStringLiteral(":room_id"), update.roomId);
+        roomType.bindValue(QStringLiteral(":room_type"), update.roomType);
+        roomType.bindValue(QStringLiteral(":room_version"), update.roomVersion);
+        if (!roomType.exec()) { rollbackAll(); return false; }
+    }
+    for (const MatrixSyncMember &update : batch.members) {
+        contact.bindValue(QStringLiteral(":user_id"), update.userId);
+        contact.bindValue(QStringLiteral(":display_name"), update.displayName);
+        contact.bindValue(QStringLiteral(":avatar_url"), update.avatarUrl);
+        if (!contact.exec()) { rollbackAll(); return false; }
+        member.bindValue(QStringLiteral(":room_id"), update.roomId);
+        member.bindValue(QStringLiteral(":user_id"), update.userId);
+        member.bindValue(QStringLiteral(":membership"), update.membership);
+        member.bindValue(QStringLiteral(":display_name"), update.displayName);
+        member.bindValue(QStringLiteral(":avatar_url"), update.avatarUrl);
+        member.bindValue(QStringLiteral(":event_id"), update.eventId);
+        if (!member.exec()) { rollbackAll(); return false; }
+        memberHistory.bindValue(QStringLiteral(":room_id"), update.roomId);
+        memberHistory.bindValue(QStringLiteral(":user_id"), update.userId);
+        memberHistory.bindValue(QStringLiteral(":membership"), update.membership);
+        memberHistory.bindValue(QStringLiteral(":display_name"), update.displayName);
+        memberHistory.bindValue(QStringLiteral(":avatar_url"), update.avatarUrl);
+        memberHistory.bindValue(QStringLiteral(":valid_from"), update.timestamp);
+        memberHistory.bindValue(QStringLiteral(":event_id"), update.eventId);
+        if (!memberHistory.exec()) { rollbackAll(); return false; }
+    }
+    for (const MatrixSyncReceipt &update : batch.receipts) {
+        receipt.bindValue(QStringLiteral(":room_id"), update.roomId);
+        receipt.bindValue(QStringLiteral(":user_id"), update.userId);
+        receipt.bindValue(QStringLiteral(":event_id"), update.eventId);
+        receipt.bindValue(QStringLiteral(":receipt_type"), update.receiptType);
+        receipt.bindValue(QStringLiteral(":timestamp"), update.timestamp);
+        if (!receipt.exec()) { rollbackAll(); return false; }
+    }
+    QSqlQuery release(FDatabase);
+    return release.exec(QStringLiteral("RELEASE SAVEPOINT save_sync_state_batch"));
+}
+
 bool MatrixDatabase::saveRoomMember(const QString &roomId, const QString &userId,
                                     const QString &membership, const QString &displayName,
                                     const QString &avatarUrl, const QString &eventId)
@@ -1349,6 +1549,55 @@ QList<MatrixMemberDisplayNameVersion> MatrixDatabase::historicalMemberDisplayNam
         versions.append(version);
     }
     return versions;
+}
+
+bool MatrixDatabase::historicalMemberDisplayNameHistoryBatch(
+    const QMap<QString, QSet<QString>> &requests,
+    QMap<QString, QMap<QString, QList<MatrixMemberDisplayNameVersion>>> &histories) const
+{
+    histories.clear();
+    if (!FisOpen || !FDatabase.isOpen())
+        return false;
+
+    QList<QPair<QString, QString>> requestedPairs;
+    for (auto roomIt = requests.constBegin(); roomIt != requests.constEnd(); ++roomIt)
+        for (const QString &userId : roomIt.value()) {
+            histories[roomIt.key()].insert(userId, {});
+            requestedPairs.append(qMakePair(roomIt.key(), userId));
+        }
+
+    constexpr int pairsPerQuery = 200;
+    for (int offset = 0; offset < requestedPairs.size(); offset += pairsPerQuery) {
+        const int count = qMin(pairsPerQuery, requestedPairs.size() - offset);
+        QStringList values;
+        values.reserve(count);
+        for (int i = 0; i < count; ++i)
+            values.append(QStringLiteral("(?, ?)"));
+
+        QSqlQuery query(FDatabase);
+        query.prepare(QStringLiteral(
+            "WITH requested(room_id, user_id) AS (VALUES %1) "
+            "SELECT history.room_id, history.user_id, history.valid_from, history.display_name "
+            "FROM room_member_history AS history "
+            "JOIN requested ON requested.room_id = history.room_id "
+            "AND requested.user_id = history.user_id "
+            "ORDER BY history.room_id, history.user_id, history.valid_from ASC")
+            .arg(values.join(QLatin1Char(','))));
+        for (int i = 0; i < count; ++i) {
+            const auto &pair = requestedPairs.at(offset + i);
+            query.bindValue(i * 2, pair.first);
+            query.bindValue(i * 2 + 1, pair.second);
+        }
+        if (!query.exec())
+            return false;
+        while (query.next()) {
+            MatrixMemberDisplayNameVersion version;
+            version.validFrom = query.value(2).toLongLong();
+            version.displayName = query.value(3).toString();
+            histories[query.value(0).toString()][query.value(1).toString()].append(version);
+        }
+    }
+    return true;
 }
 
 bool MatrixDatabase::setReadMarkers(const QString &roomId, const QString &fullyReadEventId, const QString &readEventId)
@@ -1591,6 +1840,96 @@ bool MatrixDatabase::persistDecryptedMegolmEvent(const QString &sessionId, quint
     QSqlQuery release(FDatabase);
     if (!release.exec(QStringLiteral("RELEASE SAVEPOINT persist_decrypted_megolm_event"))) {
         rollbackSavepoint();
+        return false;
+    }
+    return true;
+}
+
+bool MatrixDatabase::persistDecryptedMegolmEvents(QList<MatrixMegolmDecryption> &events)
+{
+    for (MatrixMegolmDecryption &event : events) {
+        event.replayDetected = false;
+        event.persisted = false;
+    }
+    if (events.isEmpty())
+        return true;
+    if (!FisOpen || !FDatabase.isOpen())
+        return false;
+
+    // One savepoint and three prepared statements for the whole sync batch,
+    // instead of a savepoint and fresh statements for every decrypted event.
+    QSqlQuery savepoint(FDatabase);
+    if (!savepoint.exec(QStringLiteral("SAVEPOINT persist_decrypted_megolm_events")))
+        return false;
+    const auto rollbackAll = [this]() {
+        QSqlQuery rollback(FDatabase);
+        if (!rollback.exec(QStringLiteral(
+                "ROLLBACK TO SAVEPOINT persist_decrypted_megolm_events")))
+            return false;
+        QSqlQuery release(FDatabase);
+        return release.exec(QStringLiteral("RELEASE SAVEPOINT persist_decrypted_megolm_events"));
+    };
+
+    QSqlQuery lookup(FDatabase);
+    lookup.prepare(QStringLiteral(
+        "SELECT event_id FROM olm_megolm_message_indices "
+        "WHERE session_id = :session_id AND message_index = :message_index"));
+    QSqlQuery insertIndex(FDatabase);
+    insertIndex.prepare(QStringLiteral(
+        "INSERT INTO olm_megolm_message_indices "
+        "(session_id, message_index, event_id) VALUES "
+        "(:session_id, :message_index, :event_id)"));
+    QSqlQuery saveSession(FDatabase);
+    saveSession.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO olm_megolm_sessions "
+        "(session_id, room_id, sender_key, pickle, sender_claimed_ed25519, "
+        "forwarding_curve25519_key_chain) "
+        "VALUES (:session_id, :room_id, :sender_key, :pickle, "
+        ":claimed_ed25519, :forwarding_chain)"));
+
+    for (MatrixMegolmDecryption &event : events) {
+        if (event.sessionId.isEmpty() || event.eventId.isEmpty() || event.roomId.isEmpty() ||
+            event.senderKey.isEmpty() || event.pickle.isEmpty())
+            continue;
+        lookup.bindValue(QStringLiteral(":session_id"), event.sessionId);
+        lookup.bindValue(QStringLiteral(":message_index"), event.messageIndex);
+        if (!lookup.exec()) {
+            rollbackAll();
+            return false;
+        }
+        if (lookup.next()) {
+            event.replayDetected = lookup.value(0).toString() != event.eventId;
+            if (event.replayDetected) {
+                event.persisted = true;
+                continue;
+            }
+        } else {
+            insertIndex.bindValue(QStringLiteral(":session_id"), event.sessionId);
+            insertIndex.bindValue(QStringLiteral(":message_index"), event.messageIndex);
+            insertIndex.bindValue(QStringLiteral(":event_id"), event.eventId);
+            if (!insertIndex.exec()) {
+                rollbackAll();
+                return false;
+            }
+        }
+        saveSession.bindValue(QStringLiteral(":session_id"), event.sessionId);
+        saveSession.bindValue(QStringLiteral(":room_id"), event.roomId);
+        saveSession.bindValue(QStringLiteral(":sender_key"), event.senderKey);
+        saveSession.bindValue(QStringLiteral(":pickle"), event.pickle);
+        saveSession.bindValue(QStringLiteral(":claimed_ed25519"), event.claimedEd25519);
+        saveSession.bindValue(QStringLiteral(":forwarding_chain"),
+                              event.forwardingChainJson.isEmpty()
+                                  ? QStringLiteral("[]") : event.forwardingChainJson);
+        if (!saveSession.exec()) {
+            rollbackAll();
+            return false;
+        }
+        event.persisted = true;
+    }
+    QSqlQuery release(FDatabase);
+    if (!release.exec(QStringLiteral("RELEASE SAVEPOINT persist_decrypted_megolm_events"))) {
+        for (MatrixMegolmDecryption &event : events)
+            event.persisted = false;
         return false;
     }
     return true;

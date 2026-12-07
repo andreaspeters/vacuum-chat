@@ -97,6 +97,15 @@ public:
 		network.FAccesToken = QStringLiteral("synthetic-test-token");
 		network.setServerUrl(QStringLiteral("http://127.0.0.1:%1").arg(port));
 	}
+	static void setDatabaseProfileDirectory(MatrixNetwork &network,
+		const QString &profileDirectory)
+	{
+		network.setDatabaseProfileDirectory(profileDirectory);
+	}
+	static QString databaseProfileDirectory(MatrixNetwork &network)
+	{
+		return network.databaseProfileDirectory();
+	}
 	static void configureMemberActionRequest(MatrixNetwork &network, quint16 port,
 		const QString &roomId, const QString &ownUserId)
 	{
@@ -203,6 +212,14 @@ public:
 	static void dispatchLiveSyncEvents(Matrix &matrix, const QList<MatrixTextEvent> &events)
 	{
 		matrix.onSyncReceived(events);
+	}
+	static void scheduleRosterChanged(Matrix &matrix)
+	{
+		matrix.scheduleProtocolRosterChanged();
+	}
+	static bool rosterChangedScheduled(const Matrix &matrix)
+	{
+		return matrix.FRosterChangedScheduled;
 	}
 	static void loadHistoryPage(Matrix &matrix, const QString &roomId,
 		const MatrixHistoryPageResult &result, QObject *callbackContext,
@@ -556,6 +573,43 @@ int main(int argc, char **argv)
     if (!testCachedMemberPowerLevelsRefresh(matrix, network))
         return 1;
     if (!testMemberActionsWaitForAsyncRoomData(matrix, network))
+        return 1;
+
+    MatrixNetwork profileDirectoryNetwork;
+    MatrixNetworkTestAccess::setDatabaseProfileDirectory(profileDirectoryNetwork,
+        QStringLiteral("/profile-cache-test"));
+    if (!check(MatrixNetworkTestAccess::databaseProfileDirectory(profileDirectoryNetwork) ==
+            QStringLiteral("/profile-cache-test"),
+            "configured profile directory is returned without waiting for the database thread"))
+        return 1;
+
+    Matrix roomTypePreservationMatrix;
+    ProtocolRoom cachedRoomType;
+    cachedRoomType.id = QStringLiteral("!cached-type:example.org");
+    cachedRoomType.roomType = QStringLiteral("m.space");
+    MatrixSyncBatchTestAccess::setProtocolRooms(roomTypePreservationMatrix, {cachedRoomType});
+    ProtocolRoom refreshedRoom;
+    refreshedRoom.id = cachedRoomType.id;
+    MatrixSyncBatchTestAccess::setMemberActionRoster(roomTypePreservationMatrix, {refreshedRoom});
+    if (!check(roomTypePreservationMatrix.room(cachedRoomType.id).roomType == cachedRoomType.roomType,
+            "roster refresh preserves known room types without rescanning the previous roster"))
+        return 1;
+
+    Matrix rosterCoalescingMatrix;
+    int rosterChangedSignals = 0;
+    QObject::connect(&rosterCoalescingMatrix, &Matrix::protocolRosterChanged,
+        [&rosterChangedSignals]() { ++rosterChangedSignals; });
+    MatrixSyncBatchTestAccess::scheduleRosterChanged(rosterCoalescingMatrix);
+    MatrixSyncBatchTestAccess::scheduleRosterChanged(rosterCoalescingMatrix);
+    MatrixSyncBatchTestAccess::scheduleRosterChanged(rosterCoalescingMatrix);
+    if (!check(MatrixSyncBatchTestAccess::rosterChangedScheduled(rosterCoalescingMatrix) &&
+            rosterChangedSignals == 0,
+            "roster refresh requests are deferred and coalesced"))
+        return 1;
+    QCoreApplication::processEvents();
+    if (!check(rosterChangedSignals == 1 &&
+            !MatrixSyncBatchTestAccess::rosterChangedScheduled(rosterCoalescingMatrix),
+            "coalesced roster changes emit exactly once per event-loop turn"))
         return 1;
 
     if (!check(matrix.formatEmoticonsForSending(QStringLiteral("hello :-)")) ==

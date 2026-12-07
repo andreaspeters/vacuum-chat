@@ -13,7 +13,9 @@
 #include <QJsonArray>
 #include <QVector>
 #include <QImage>
+#include <QList>
 #include <QMap>
+#include <QSet>
 #include <QVariant>
 #include <QtPlugin>
 #include <interfaces/imessage.h>
@@ -211,6 +213,7 @@ signals:
 		const QString &status, const QString &serverEventId);
 	void messageReceived(const BasicMessage &message);  // Protocol-neutral message signal
 	void messageHistoryChanged(const QString &roomId, const QList<MatrixTextEvent> &events);
+	void historyBackupWriteFinished(const QString &roomId);
 	void presenceReceived(const ProtocolPresenceUpdate &update);  // Protocol-neutral presence signal
 	void typingChanged(const ProtocolTypingUpdate &update);  // Protocol-neutral typing signal
 	void receiptReceived(const MatrixReceipt &receipt);
@@ -262,9 +265,10 @@ private slots:
 
 private:
 	friend class MatrixNetworkTestAccess;
+	void completeHistoryBackupWrite(const QString &roomId);
 
 	void runDatabase(const std::function<void(MatrixDatabase &)> &operation);
-	QString databaseProfileDirectory();
+	QString databaseProfileDirectory() const;
 	bool validateAndNormalizeServerUrl(const QString &serverUrl, QString &normalized) const;
 	QString constructUrl(const QString &path) const;
 	void setDefaultRequestHeaders(QNetworkRequest &request) const;
@@ -286,10 +290,14 @@ private:
 	void cleanupReply(QNetworkReply *reply);
 	void scheduleSyncRetry(int delayMs = 1000);
 	void loadMessageHistory();
+	void trimMessageHistory(const QString &roomId);
+	void scheduleHistoryBackupWrite(const QString &roomId, QList<MatrixTextEvent> events);
+	void flushHistoryBackupWrite(const QString &roomId);
 	void saveMessageHistory(const QString &roomId) const;
-	void saveSyncHistoryBackup(const QList<MatrixTextEvent> &events) const;
+	void saveSyncHistoryBackup(const QList<MatrixTextEvent> &events);
 	void restorePersistedRooms();
 	void emitRosterSnapshot(bool refreshVerificationStates = true);
+	void flushRosterSnapshot();
 	void emitRoomMetadataUpdate(const QString &roomId, bool refreshVerificationStates = true);
 	bool mergeMessageEvent(const MatrixTextEvent &event, bool fromHistoryBackfill = false,
 		bool deferUiDelivery = false);
@@ -382,6 +390,10 @@ private:
 	bool FKeysUploadInFlight = false;
 	bool FKeysUploadCollisionRetried = false;
 	bool FInitialSyncComplete = false;
+	bool FRosterSnapshotScheduled = false;
+	bool FRosterSnapshotVerificationRefresh = false;
+	QSet<QString> FHistoryBackupWritesInFlight;
+	QMap<QString, QList<MatrixTextEvent>> FPendingHistoryBackupEvents;
 	bool FUseHttp2 = false;
 	QMap<QString, QList<MatrixTextEvent>> FMessageHistory;
 	QSet<QString> FHistoryLoadedRooms;

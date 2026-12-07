@@ -24,6 +24,8 @@
 #include <QJsonArray>
 #include <QVariantMap>
 #include <QTimer>
+#include <QThreadPool>
+#include <QRunnable>
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -286,14 +288,12 @@ void MatrixNetwork::runDatabase(const std::function<void(MatrixDatabase &)> &ope
 		Qt::BlockingQueuedConnection);
 }
 
-QString MatrixNetwork::databaseProfileDirectory()
+QString MatrixNetwork::databaseProfileDirectory() const
 {
-	QString profileDirectory;
-	runDatabase([&](MatrixDatabase &database) {
-		profileDirectory = database.profileDirectory();
-		return true;
-	});
-	return profileDirectory;
+	// The profile path is already mirrored on MatrixNetwork by
+	// setDatabaseProfileDirectory; reading it from the DB worker here would
+	// block the network event loop and issue a cross-thread wakeup per image.
+	return FDatabaseProfileDirectory;
 }
 
 bool MatrixNetwork::validateAndNormalizeServerUrl(const QString &serverUrl, QString &normalized) const
@@ -2186,8 +2186,24 @@ void MatrixNetwork::emitRoomMetadataUpdate(const QString &roomId, bool refreshVe
 
 void MatrixNetwork::emitRosterSnapshot(bool refreshVerificationStates)
 {
+	// Coalesce roster snapshots: many state changes within one event-loop turn
+	// (sync invites/leaves, member updates) must produce a single
+	// rosterChanged signal instead of one full roster rebuild per change.
+	FRosterSnapshotVerificationRefresh =
+		FRosterSnapshotVerificationRefresh || refreshVerificationStates;
+	if (FRosterSnapshotScheduled)
+		return;
+	FRosterSnapshotScheduled = true;
+	QTimer::singleShot(0, this, [this]() { flushRosterSnapshot(); });
+}
+
+void MatrixNetwork::flushRosterSnapshot()
+{
+	FRosterSnapshotScheduled = false;
+	const bool refreshVerificationStates = FRosterSnapshotVerificationRefresh;
+	FRosterSnapshotVerificationRefresh = false;
 	QList<ProtocolRoom> currentRooms;
-	QStringList memberIds;
+	QSet<QString> memberIdSet;
 	for (auto roomIt = FRooms.begin(); roomIt != FRooms.end(); ++roomIt) {
 		roomIt->isDirect = FHasDirectRoomData && FDirectRoomIds.contains(roomIt.key());
 		if (roomIt->isDirect)
@@ -2198,9 +2214,9 @@ void MatrixNetwork::emitRosterSnapshot(bool refreshVerificationStates)
 				}
 		for (const ProtocolRosterEntry &member : roomIt->members)
 			if (!member.id.isEmpty())
-				memberIds.append(member.id);
+				memberIdSet.insert(member.id);
 	}
-	memberIds.removeDuplicates();
+	const QStringList memberIds = memberIdSet.values();
 	QMap<QString, bool> verificationStates;
 	bool verificationStatesLoaded = false;
 	if (refreshVerificationStates) {
@@ -5149,17 +5165,14 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	}
 
 	QMap<QString, QList<MatrixTimelineEvent>> persistentEvents;
+	QList<MatrixMegolmDecryption> pendingMegolmDecryption;
 	bool syncMetadataStarted = false;
 	runDatabase([&](MatrixDatabase &database) {
 		syncMetadataStarted = database.beginSyncMetadataBatch();
 	});
 	if (!syncMetadataStarted)
 		qWarning() << "Failed to begin Matrix sync metadata transaction";
-	const auto databaseBool = [this](const std::function<bool(MatrixDatabase &)> &operation) {
-		bool result = false;
-		runDatabase([&](MatrixDatabase &database) { result = operation(database); });
-		return result;
-	};
+	MatrixSyncStateBatch syncStateBatch;
 	QList<QString> joinedRoomIds;
 	joinedRoomIds.reserve(joined.size());
 	if (!FActiveRoomId.isEmpty() && joined.contains(FActiveRoomId))
@@ -5167,17 +5180,67 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	for (auto roomIt = joined.constBegin(); roomIt != joined.constEnd(); ++roomIt)
 		if (roomIt.key() != FActiveRoomId)
 			joinedRoomIds.append(roomIt.key());
+	// Load every Megolm session needed by this sync in one worker roundtrip
+	// instead of issuing one blocking query per encrypted event.
+	QSet<QString> syncMegolmSessionIdSet;
+	for (const QString &roomId : joinedRoomIds) {
+		const QJsonArray timelineEvents = joined.value(roomId).toObject()
+			.value(QStringLiteral("timeline")).toObject()
+			.value(QStringLiteral("events")).toArray();
+		for (const QJsonValue &eventVal : timelineEvents) {
+			const QJsonObject event = eventVal.toObject();
+			const QJsonObject content = event.value(QStringLiteral("content")).toObject();
+			if (event.value(QStringLiteral("type")).toString() != QStringLiteral("m.room.encrypted") ||
+				content.value(QStringLiteral("algorithm")).toString() !=
+					QStringLiteral("m.megolm.v1.aes-sha2"))
+				continue;
+			const QString sessionId = content.value(QStringLiteral("session_id")).toString();
+			if (!sessionId.isEmpty())
+				syncMegolmSessionIdSet.insert(sessionId);
+		}
+	}
+	const QStringList syncMegolmSessionIds = syncMegolmSessionIdSet.values();
+	QMap<QString, QString> storedRoomIds;
+	QMap<QString, QString> storedSenderKeys;
+	QMap<QString, QByteArray> sessionPickles;
+	QMap<QString, QString> storedClaimedEd25519;
+	QMap<QString, QString> storedForwardingChains;
+	runDatabase([&](MatrixDatabase &database) {
+		database.loadMegolmSessions(syncMegolmSessionIds, storedRoomIds, storedSenderKeys,
+			sessionPickles, &storedClaimedEd25519, &storedForwardingChains);
+	});
+	QMap<QString, QString> storedBoundaryPrevBatches;
+	QMap<QString, bool> storedBoundaryLimited;
+	runDatabase([&](MatrixDatabase &database) {
+		database.loadRoomTimelineBoundaries(joinedRoomIds, storedBoundaryPrevBatches,
+			storedBoundaryLimited);
+	});
+	QMap<QString, QSet<QString>> historicalNameRequests;
+	for (const QString &roomId : joinedRoomIds) {
+		const QJsonArray timelineEvents = joined.value(roomId).toObject()
+			.value(QStringLiteral("timeline")).toObject()
+			.value(QStringLiteral("events")).toArray();
+		for (const QJsonValue &eventVal : timelineEvents) {
+			const QString sender = eventVal.toObject().value(QStringLiteral("sender")).toString();
+			if (!sender.isEmpty())
+				historicalNameRequests[roomId].insert(sender);
+		}
+	}
+	QMap<QString, QMap<QString, QList<MatrixMemberDisplayNameVersion>>> historicalNames;
+	runDatabase([&](MatrixDatabase &database) {
+		database.historicalMemberDisplayNameHistoryBatch(historicalNameRequests, historicalNames);
+	});
+	for (auto roomIt = historicalNames.constBegin(); roomIt != historicalNames.constEnd(); ++roomIt)
+		for (auto userIt = roomIt.value().constBegin(); userIt != roomIt.value().constEnd(); ++userIt)
+			historicalMemberNameCache.prime(roomIt.key(), userIt.key(), userIt.value());
+	QMap<QString, MatrixRoomSyncMetadata> roomSyncMetadata;
 	for (const QString &roomId : joinedRoomIds) {
 		FPromptedInviteRoomIds.remove(roomId);
 		const QJsonObject roomData = joined.value(roomId).toObject();
 		if (!FRoomPrevBatch.contains(roomId)) {
-			QString storedPrevBatch;
-			bool storedLimited = false;
-			bool boundaryLoaded = false;
-			runDatabase([&](MatrixDatabase &database) {
-				boundaryLoaded = database.loadRoomTimelineBoundary(roomId, storedPrevBatch, storedLimited);
-			});
-			if (boundaryLoaded && !storedPrevBatch.isEmpty()) {
+			const QString storedPrevBatch = storedBoundaryPrevBatches.value(roomId);
+			const bool storedLimited = storedBoundaryLimited.value(roomId, false);
+			if (!storedPrevBatch.isEmpty()) {
 				FRoomPrevBatch.insert(roomId, storedPrevBatch);
 				if (storedLimited)
 					FLimitedRooms.insert(roomId);
@@ -5225,8 +5288,22 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			FRoomPrevBatch.remove(roomId);
 			continue;
 		}
+		MatrixRoomSyncMetadata &roomMetadata = roomSyncMetadata[roomId];
+		roomMetadata.roomId = roomId;
 		ProtocolRoom &room = FRooms[roomId];
 		room.id = roomId;
+		const auto captureRoomState = [this, &roomMetadata, &room](
+			const QString &replacementRoom, const QString &boundaryToken) {
+			roomMetadata.name = room.name;
+			roomMetadata.topic = room.subject;
+			roomMetadata.avatarUrl = room.avatarUrl;
+			roomMetadata.membership = room.membership;
+			roomMetadata.isDirect = FDirectRoomIds.contains(room.id);
+			roomMetadata.isEncrypted = room.isEncrypted;
+			roomMetadata.encryptionStateKnown = room.encryptionStateKnown;
+			roomMetadata.replacementRoomId = replacementRoom;
+			roomMetadata.prevBatch = boundaryToken;
+		};
 		if (room.roomType.isEmpty())
 			room.roomType = FKnownRoomTypes.value(roomId);
 		room.membership = QStringLiteral("join");
@@ -5276,11 +5353,11 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 				const QString roomType = content.value(QStringLiteral("type")).toString();
 				room.roomType = roomType;
 				const QString roomVersion = content.value(QStringLiteral("room_version")).toString();
-				bool roomTypeSaved = databaseBool([&](MatrixDatabase &database) {
-					return database.saveRoomType(roomId, roomType, roomVersion);
-				});
-				if (!roomTypeSaved)
-					qWarning() << "Failed to persist Matrix room type" << roomId;
+				MatrixSyncRoomType typeUpdate;
+				typeUpdate.roomId = roomId;
+				typeUpdate.roomType = roomType;
+				typeUpdate.roomVersion = roomVersion;
+				syncStateBatch.roomTypes.append(typeUpdate);
 			}
 			else if (stateType == QStringLiteral("m.room.member")) {
 				const QString userId = stateEvent.value("state_key").toString();
@@ -5296,20 +5373,17 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 				if (member.isValid)
 					room.members.append(member);
 				const QString memberEventId = stateEvent.value(QStringLiteral("event_id")).toString();
-				bool memberSaved = databaseBool([&](MatrixDatabase &database) {
-					return database.saveRoomMember(roomId, userId, membership, member.name,
-						member.avatarUrl, memberEventId);
-				});
-				if (!memberSaved)
-					qWarning() << "Failed to persist Matrix room member" << roomId << userId;
 				const qint64 memberTimestamp = stateEvent.value(QStringLiteral("origin_server_ts"))
 					.toVariant().toLongLong();
-				bool memberHistorySaved = databaseBool([&](MatrixDatabase &database) {
-					return database.saveRoomMemberHistory(roomId, userId, membership, member.name,
-						member.avatarUrl, memberTimestamp, memberEventId);
-				});
-				if (!memberHistorySaved)
-					qWarning() << "Failed to persist Matrix member history" << roomId << userId;
+				MatrixSyncMember memberUpdate;
+				memberUpdate.roomId = roomId;
+				memberUpdate.userId = userId;
+				memberUpdate.membership = membership;
+				memberUpdate.displayName = member.name;
+				memberUpdate.avatarUrl = member.avatarUrl;
+				memberUpdate.eventId = memberEventId;
+				memberUpdate.timestamp = memberTimestamp;
+				syncStateBatch.members.append(memberUpdate);
 			}
 			else if (stateType == QStringLiteral("m.room.power_levels") &&
 				stateEvent.value(QStringLiteral("state_key")).toString().isEmpty())
@@ -5333,11 +5407,13 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 							const QString userId = userIt.key();
 							const QJsonObject receipt = userIt.value().toObject();
 							const qint64 timestamp = receipt.value(QStringLiteral("ts")).toVariant().toLongLong();
-							const bool receiptSaved = databaseBool([&](MatrixDatabase &database) {
-								return database.saveReceipt(roomId, userId, eventId, receiptType, timestamp);
-							});
-							if (!receiptSaved)
-								qWarning() << "Failed to persist Matrix receipt" << roomId << userId << eventId;
+							MatrixSyncReceipt receiptUpdate;
+							receiptUpdate.roomId = roomId;
+							receiptUpdate.userId = userId;
+							receiptUpdate.eventId = eventId;
+							receiptUpdate.receiptType = receiptType;
+							receiptUpdate.timestamp = timestamp;
+							syncStateBatch.receipts.append(receiptUpdate);
 							MatrixReceipt update{roomId, userId, eventId, receiptType, timestamp};
 							emit receiptReceived(update);
 						}
@@ -5366,12 +5442,8 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 		if (!prevBatch.isEmpty())
 			FRoomPrevBatch.insert(roomId, prevBatch);
 		const QString boundaryToken = prevBatch.isEmpty() ? FRoomPrevBatch.value(roomId) : prevBatch;
-		const bool boundarySaved = databaseBool([&](MatrixDatabase &database) {
-			return database.saveRoomTimelineBoundary(roomId, boundaryToken,
-				timeline.value(QStringLiteral("limited")).toBool());
-		});
-		if (!boundarySaved)
-			qWarning() << "Failed to persist Matrix timeline boundary" << roomId;
+		roomMetadata.prevBatch = boundaryToken;
+		roomMetadata.limited = timeline.value(QStringLiteral("limited")).toBool();
 		const QJsonArray roomAccountEvents = roomData.value(QStringLiteral("account_data"))
 			.toObject().value(QStringLiteral("events")).toArray();
 		for (const QJsonValue &accountValue : roomAccountEvents) {
@@ -5379,11 +5451,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			const QString accountType = accountEvent.value(QStringLiteral("type")).toString();
 			const QJsonObject content = accountEvent.value(QStringLiteral("content")).toObject();
 			const QByteArray accountJson = QJsonDocument(content).toJson(QJsonDocument::Compact);
-			const bool accountDataSaved = databaseBool([&](MatrixDatabase &database) {
-				return database.saveRoomAccountData(roomId, accountType, accountJson);
-			});
-			if (!accountDataSaved)
-				qWarning() << "Failed to persist Matrix room account data" << roomId << accountType;
+			roomMetadata.accountData.insert(accountType, accountJson);
 			if (accountType == QStringLiteral("m.fully_read"))
 				room.fullyReadEventId = content.value(QStringLiteral("event_id")).toString();
 			else if (accountType == QStringLiteral("m.read_marker")) {
@@ -5397,14 +5465,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			} else if (accountType == QStringLiteral("m.marked_unread"))
 				room.markedUnread = content.value(QStringLiteral("unread")).toBool();
 		}
-		const bool roomStateSaved = databaseBool([&](MatrixDatabase &database) {
-			return database.saveRoomState(roomId, room.name, room.subject, room.avatarUrl,
-				room.membership, FDirectRoomIds.contains(roomId), room.isEncrypted,
-				room.encryptionStateKnown,
-				replacementRoom, boundaryToken);
-		});
-		if (!roomStateSaved)
-			qWarning() << "Failed to persist Matrix room state" << roomId;
+		captureRoomState(replacementRoom, boundaryToken);
 		if (room.name.isEmpty())
 			requestRoomName(roomId);
 		if (roomId == FActiveRoomId)
@@ -5447,32 +5508,23 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 				eventContent.value(QStringLiteral("algorithm")).toString() ==
 				QStringLiteral("m.megolm.v1.aes-sha2")) {
 				const QString megolmSessionId = eventContent.value(QStringLiteral("session_id")).toString();
-				QByteArray sessionPickle;
-				QString storedRoomId;
-				QString storedSenderKey;
-				runDatabase([&](MatrixDatabase &database) {
-				database.loadMegolmSession(megolmSessionId, storedRoomId, storedSenderKey, sessionPickle);
-			});
-			decryptResult = FOlmCrypto.decryptMegolmDetailedWithPickle(
-				megolmSessionId,
-				eventContent.value(QStringLiteral("ciphertext")).toString().toUtf8(), sessionPickle);
+				const QByteArray sessionPickle = sessionPickles.value(megolmSessionId);
+				const QString storedRoomId = storedRoomIds.value(megolmSessionId);
+				const QString storedSenderKey = storedSenderKeys.value(megolmSessionId);
+				decryptResult = FOlmCrypto.decryptMegolmDetailedWithPickle(
+					megolmSessionId,
+					eventContent.value(QStringLiteral("ciphertext")).toString().toUtf8(), sessionPickle);
 				if (decryptResult.succeeded()) {
-					bool replayDetected = false;
-					const QString eventId = event.value(QStringLiteral("event_id")).toString();
-					bool decryptedEventPersisted = false;
-					runDatabase([&](MatrixDatabase &database) {
-						decryptedEventPersisted = database.persistDecryptedMegolmEvent(
-							megolmSessionId, decryptResult.messageIndex, eventId, storedRoomId,
-							storedSenderKey, decryptResult.updatedSessionPickle, replayDetected);
-					});
-					if (!decryptedEventPersisted) {
-						decryptResult.status = QStringLiteral("failed");
-						decryptResult.error = QStringLiteral("decrypted_event_persistence_failed");
-					} else if (replayDetected) {
-						decryptResult.status = QStringLiteral("replay");
-						decryptResult.error = QStringLiteral("message_index_event_conflict");
-						decryptResult.plaintext.clear();
-					}
+					MatrixMegolmDecryption persistence;
+					persistence.sessionId = megolmSessionId;
+					persistence.messageIndex = decryptResult.messageIndex;
+					persistence.eventId = event.value(QStringLiteral("event_id")).toString();
+					persistence.roomId = storedRoomId;
+					persistence.senderKey = storedSenderKey;
+					persistence.pickle = decryptResult.updatedSessionPickle;
+					persistence.claimedEd25519 = storedClaimedEd25519.value(megolmSessionId);
+					persistence.forwardingChainJson = storedForwardingChains.value(megolmSessionId);
+					pendingMegolmDecryption.append(persistence);
 				}
 				const QByteArray plaintext = decryptResult.plaintext;
 				QJsonParseError decryptedError;
@@ -5490,14 +5542,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			}
 			if (eventType == QStringLiteral("m.room.encryption")) {
 				room.isEncrypted = room.encryptionStateKnown = true;
-				const bool encryptionStateSaved = databaseBool([&](MatrixDatabase &database) {
-					return database.saveRoomState(roomId, room.name, room.subject, room.avatarUrl,
-						room.membership, FDirectRoomIds.contains(roomId), room.isEncrypted,
-						room.encryptionStateKnown,
-						replacementRoom, boundaryToken);
-				});
-				if (!encryptionStateSaved)
-					emit syncError(QStringLiteral("Failed to persist Matrix room encryption state"));
+				captureRoomState(replacementRoom, boundaryToken);
 				continue;
 			}
 			if (eventType == QStringLiteral("m.room.name")) {
@@ -5743,6 +5788,53 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			if ((!transactionId.isEmpty() && replacePendingEvent(roomId, transactionId, matrixEvent)) ||
 				mergeMessageEvent(matrixEvent, false, true))
 				events.append(matrixEvent);
+		}
+	}
+	QSet<QString> trimmedHistoryRooms;
+	for (const MatrixTextEvent &event : events)
+		trimmedHistoryRooms.insert(event.roomId);
+	for (const QString &roomId : trimmedHistoryRooms) {
+		auto historyIt = FMessageHistory.find(roomId);
+		if (historyIt != FMessageHistory.end()) {
+			std::sort(historyIt->begin(), historyIt->end(), matrixNetworkTextEventLess);
+			trimMessageHistory(roomId);
+		}
+	}
+	runDatabase([&](MatrixDatabase &database) {
+		database.saveSyncStateBatch(syncStateBatch);
+	});
+	QList<MatrixRoomSyncMetadata> roomMetadataBatch = roomSyncMetadata.values();
+	runDatabase([&](MatrixDatabase &database) {
+		database.saveRoomSyncMetadataBatch(roomMetadataBatch);
+	});
+	bool megolmPersistenceSucceeded = true;
+	if (!pendingMegolmDecryption.isEmpty()) {
+		runDatabase([&](MatrixDatabase &database) {
+			megolmPersistenceSucceeded =
+				database.persistDecryptedMegolmEvents(pendingMegolmDecryption);
+		});
+	}
+	QMap<QString, bool> megolmPersisted;
+	QMap<QString, bool> megolmReplay;
+	for (const MatrixMegolmDecryption &item : pendingMegolmDecryption) {
+		megolmPersisted.insert(item.eventId, item.persisted && megolmPersistenceSucceeded);
+		megolmReplay.insert(item.eventId, item.replayDetected);
+	}
+	for (MatrixTextEvent &event : events) {
+		if (!megolmPersisted.contains(event.eventId))
+			continue;
+		if (!megolmPersisted.value(event.eventId)) {
+			event.metadata.insert(QStringLiteral("decryption_status"), QStringLiteral("failed"));
+			event.metadata.insert(QStringLiteral("decryption_error"),
+				QStringLiteral("decrypted_event_persistence_failed"));
+			event.content.clear();
+			event.metadata.remove(QStringLiteral("body"));
+		} else if (megolmReplay.value(event.eventId)) {
+			event.metadata.insert(QStringLiteral("decryption_status"), QStringLiteral("replay"));
+			event.metadata.insert(QStringLiteral("decryption_error"),
+				QStringLiteral("message_index_event_conflict"));
+			event.content.clear();
+			event.metadata.remove(QStringLiteral("body"));
 		}
 	}
 	bool metadataCommitted = false;
@@ -6363,7 +6455,7 @@ QList<MatrixTextEvent> MatrixNetwork::historyBackfill(const QString &roomId, int
 		FRoomPrevBatch[roomId] = nextToken;
 
 	if (!result.isEmpty())
-		saveMessageHistory(roomId);
+		scheduleHistoryBackupWrite(roomId, result);
 	emit messageHistoryChanged(roomId, FMessageHistory.value(roomId));
 
 	// Do not chase the server cursor automatically. The caller owns paging:
@@ -6487,6 +6579,18 @@ void MatrixNetwork::restorePersistedAccountState()
 	FFilterCreationAttempted = false;
 }
 
+void MatrixNetwork::trimMessageHistory(const QString &roomId)
+{
+	// Older events stay in the database and remain reachable through the
+	// existing paged history API; keep only a bounded recent window in RAM.
+	constexpr qsizetype maxCachedEvents = 500;
+	QList<MatrixTextEvent> &history = FMessageHistory[roomId];
+	if (history.size() <= maxCachedEvents)
+		return;
+	const qsizetype excess = history.size() - maxCachedEvents;
+	history.erase(history.begin(), history.begin() + excess);
+}
+
 void MatrixNetwork::loadMessageHistory()
 {
 	QElapsedTimer loadTimer;
@@ -6522,8 +6626,9 @@ void MatrixNetwork::loadMessageHistory()
 			++eventCount;
 		}
 		std::sort(history.begin(), history.end(), matrixNetworkTextEventLess);
+		trimMessageHistory(roomId);
 		emit messageHistoryChanged(roomId, history);
-		saveMessageHistory(roomId);
+		scheduleHistoryBackupWrite(roomId, history);
 	}
 
 }
@@ -6549,14 +6654,96 @@ void MatrixNetwork::saveMessageHistory(const QString &roomId) const
 		backup.saveMessageHistory(roomId, historyToSave);
 }
 
-void MatrixNetwork::saveSyncHistoryBackup(const QList<MatrixTextEvent> &events) const
+namespace {
+struct MatrixHistoryBackupExecutor
 {
-	QSet<QString> backupRooms;
+	QThreadPool pool;
+
+	MatrixHistoryBackupExecutor()
+	{
+		pool.setMaxThreadCount(1);
+		pool.setExpiryTimeout(-1);
+	}
+};
+
+QThreadPool &matrixHistoryBackupPool()
+{
+	static MatrixHistoryBackupExecutor executor;
+	return executor.pool;
+}
+}
+
+void MatrixNetwork::saveSyncHistoryBackup(const QList<MatrixTextEvent> &events)
+{
+	if (FHistoryBackupDirectory.isEmpty() || FNormalizedServerUrl.isEmpty() || FUserId.isEmpty())
+		return;
+
+	QMap<QString, QList<MatrixTextEvent>> eventsByRoom;
 	for (const MatrixTextEvent &event : events)
-		if (!event.roomId.isEmpty() && !backupRooms.contains(event.roomId)) {
-			backupRooms.insert(event.roomId);
-			saveMessageHistory(event.roomId);
-		}
+		if (!event.roomId.isEmpty())
+			eventsByRoom[event.roomId].append(event);
+
+	for (auto roomIt = eventsByRoom.constBegin(); roomIt != eventsByRoom.constEnd(); ++roomIt)
+		scheduleHistoryBackupWrite(roomIt.key(), roomIt.value());
+}
+
+void MatrixNetwork::scheduleHistoryBackupWrite(const QString &roomId,
+	QList<MatrixTextEvent> events)
+{
+	if (roomId.isEmpty() || events.isEmpty())
+		return;
+	FPendingHistoryBackupEvents[roomId].append(events);
+	flushHistoryBackupWrite(roomId);
+}
+
+void MatrixNetwork::flushHistoryBackupWrite(const QString &roomId)
+{
+	if (FHistoryBackupWritesInFlight.contains(roomId) || FHistoryBackupDirectory.isEmpty() ||
+		FNormalizedServerUrl.isEmpty() || FUserId.isEmpty())
+		return;
+
+	const QList<MatrixTextEvent> events = FPendingHistoryBackupEvents.take(roomId);
+	if (events.isEmpty())
+		return;
+
+	FHistoryBackupWritesInFlight.insert(roomId);
+	const QList<MatrixTextEvent> cachedHistory = FMessageHistory.value(roomId);
+	const QString archiveDirectory = FHistoryBackupDirectory;
+	const QString profileDirectory = FDatabaseProfileDirectory;
+	const QString serverUrl = FNormalizedServerUrl;
+	const QString userId = FUserId;
+	const bool needsLegacyMerge = !profileDirectory.isEmpty() && profileDirectory != archiveDirectory;
+	QPointer<MatrixNetwork> network(this);
+	matrixHistoryBackupPool().start(QRunnable::create(
+		[network, roomId, events, cachedHistory, archiveDirectory, profileDirectory,
+			serverUrl, userId, needsLegacyMerge]() {
+			QList<MatrixTextEvent> historyToSave = cachedHistory;
+			historyToSave.append(events);
+			if (needsLegacyMerge) {
+				QList<MatrixTextEvent> legacyHistory;
+				if (MatrixHistoryBackup(profileDirectory, serverUrl, userId)
+					.loadMessageHistory(roomId, legacyHistory))
+					historyToSave.append(legacyHistory);
+			}
+			if (!historyToSave.isEmpty())
+				MatrixHistoryBackup(archiveDirectory, serverUrl, userId)
+					.saveMessageHistory(roomId, historyToSave);
+			if (network)
+				QMetaObject::invokeMethod(network.data(), [network, roomId]() {
+					if (network)
+						network->completeHistoryBackupWrite(roomId);
+				}, Qt::QueuedConnection);
+		}));
+}
+
+void MatrixNetwork::completeHistoryBackupWrite(const QString &roomId)
+{
+	FHistoryBackupWritesInFlight.remove(roomId);
+	if (!FPendingHistoryBackupEvents.value(roomId).isEmpty()) {
+		flushHistoryBackupWrite(roomId);
+		return;
+	}
+	emit historyBackupWriteFinished(roomId);
 }
 
 bool MatrixNetwork::loadOrCreateLocalHistoryBackup(const QString &roomId,

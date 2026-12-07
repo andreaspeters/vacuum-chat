@@ -233,6 +233,7 @@ private:
 		IProtocolRoomMemberActions::MemberActionsUpdatedCallback callback;
 	};
 	void notifyPendingMemberActionObservers(const QString &roomId);
+	void scheduleProtocolRosterChanged();
 	void clearLoginRequestState();
 	void resetNetworkSessionState();
 	void appendVerificationNotification(const QString &transactionId, const QString &userId);
@@ -344,6 +345,7 @@ private:
 	qsizetype FPendingProtocolEventIndex = 0;
 	QList<MatrixTextEvent> FPendingUrgentProtocolEvents;
 	bool FProtocolEventBatchScheduled = false;
+	bool FRosterChangedScheduled = false;
 	QList<BasicMessage> FCachedHistoryQueue;
 	QMap<QString, qsizetype> FCachedHistoryRemainingByRoom;
 	bool FCachedHistoryBatchScheduled = false;

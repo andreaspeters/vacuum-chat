@@ -58,9 +58,12 @@ bool MatrixDatabaseWorker::saveRoomMembers(const QString &roomId,
 bool MatrixDatabaseWorker::loadMegolmSessions(const QStringList &sessionIds,
                                               QMap<QString, QString> &roomIds,
                                               QMap<QString, QString> &senderKeys,
-                                              QMap<QString, QByteArray> &pickles)
+                                              QMap<QString, QByteArray> &pickles,
+                                              QMap<QString, QString> *claimedEd25519,
+                                              QMap<QString, QString> *forwardingChainJson)
 {
-    return FDatabase.loadMegolmSessions(sessionIds, roomIds, senderKeys, pickles);
+    return FDatabase.loadMegolmSessions(sessionIds, roomIds, senderKeys, pickles,
+                                        claimedEd25519, forwardingChainJson);
 }
 
 QList<MatrixCachedRoom> MatrixDatabaseWorker::loadPersistedRooms()

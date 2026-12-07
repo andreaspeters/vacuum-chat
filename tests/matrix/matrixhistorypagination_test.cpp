@@ -594,6 +594,218 @@ int runBatchedDeviceKeysTest()
     return 0;
 }
 
+int runBatchedMegolmPersistenceTest()
+{
+    QTemporaryDir profileDirectory;
+    if (!profileDirectory.isValid())
+        return fail("could not create temporary batched Megolm profile directory");
+
+    MatrixDatabase database;
+    database.setProfileDirectory(profileDirectory.path());
+    if (!database.openForAccount(QStringLiteral("https://example.org"),
+            QStringLiteral("@batch-megolm:example.org")))
+        return fail("could not open temporary batched Megolm database");
+
+    const QString sessionId = QStringLiteral("batch-session");
+    const QString roomId = QStringLiteral("!batch:example.org");
+    const QString senderKey = QStringLiteral("batch-sender-key");
+    const QString claimed = QStringLiteral("claimed-ed25519");
+    const QString forwarding = QStringLiteral("[\"curve-key\"]");
+    if (!database.saveMegolmSession(sessionId, roomId, senderKey,
+            QByteArrayLiteral("initial-pickle"), claimed, forwarding))
+        return fail("could not seed a Megolm session for batch persistence");
+
+    MatrixMegolmDecryption first;
+    first.sessionId = sessionId;
+    first.messageIndex = 1;
+    first.eventId = QStringLiteral("$batch-1");
+    first.roomId = roomId;
+    first.senderKey = senderKey;
+    first.pickle = QByteArrayLiteral("pickle-1");
+    first.claimedEd25519 = claimed;
+    first.forwardingChainJson = forwarding;
+    MatrixMegolmDecryption second = first;
+    second.messageIndex = 2;
+    second.eventId = QStringLiteral("$batch-2");
+    second.pickle = QByteArrayLiteral("pickle-2");
+    MatrixMegolmDecryption replay = first;
+    replay.eventId = QStringLiteral("$batch-replay");
+    replay.pickle = QByteArrayLiteral("must-not-replace-pickle");
+
+    QList<MatrixMegolmDecryption> batch{first, second, replay};
+    if (!database.persistDecryptedMegolmEvents(batch) ||
+        !batch.at(0).persisted || !batch.at(1).persisted ||
+        !batch.at(2).persisted || !batch.at(2).replayDetected)
+        return fail("batched Megolm persistence must persist new indices and flag replay");
+
+    QMap<QString, QString> rooms;
+    QMap<QString, QString> senders;
+    QMap<QString, QByteArray> pickles;
+    QMap<QString, QString> claimedKeys;
+    QMap<QString, QString> forwardingChains;
+    if (!database.loadMegolmSessions({sessionId}, rooms, senders, pickles,
+            &claimedKeys, &forwardingChains))
+        return fail("could not load the batched Megolm session");
+    if (pickles.value(sessionId) != QByteArrayLiteral("pickle-2") ||
+        claimedKeys.value(sessionId) != claimed ||
+        forwardingChains.value(sessionId) != forwarding)
+        return fail("batched persistence must keep the advanced pickle and E2EE key metadata");
+
+    QList<MatrixMegolmDecryption> emptyBatch;
+    if (!database.persistDecryptedMegolmEvents(emptyBatch))
+        return fail("an empty batched Megolm persistence request must succeed");
+
+    database.close();
+    return 0;
+}
+
+int runBatchedMegolmInvalidEntryTest()
+{
+    QTemporaryDir profileDirectory;
+    if (!profileDirectory.isValid())
+        return fail("could not create temporary invalid-entry profile directory");
+
+    MatrixDatabase database;
+    database.setProfileDirectory(profileDirectory.path());
+    if (!database.openForAccount(QStringLiteral("https://example.org"),
+            QStringLiteral("@batch-invalid:example.org")))
+        return fail("could not open temporary invalid-entry database");
+
+    const QString roomId = QStringLiteral("!batch-invalid:example.org");
+    const QString sessionId = QStringLiteral("invalid-entry-session");
+    if (!database.saveMegolmSession(sessionId, roomId, QStringLiteral("sender"),
+            QByteArrayLiteral("initial-pickle")))
+        return fail("could not seed session for invalid-entry batch test");
+
+    MatrixMegolmDecryption valid;
+    valid.sessionId = sessionId;
+    valid.messageIndex = 1;
+    valid.eventId = QStringLiteral("$valid-entry");
+    valid.roomId = roomId;
+    valid.senderKey = QStringLiteral("sender");
+    valid.pickle = QByteArrayLiteral("updated-pickle");
+    MatrixMegolmDecryption invalid = valid;
+    invalid.messageIndex = 2;
+    invalid.eventId = QStringLiteral("$invalid-entry");
+    invalid.roomId.clear();
+    QList<MatrixMegolmDecryption> batch{valid, invalid};
+
+    const bool saved = database.persistDecryptedMegolmEvents(batch);
+    const bool passed = check(saved && batch.at(0).persisted && !batch.at(1).persisted,
+        "one malformed Megolm item must not roll back valid items in the same sync batch");
+    database.close();
+    return passed ? 0 : 1;
+}
+
+int runBatchedRoomMetadataTest()
+{
+    QTemporaryDir profileDirectory;
+    if (!profileDirectory.isValid())
+        return fail("could not create temporary room-metadata profile directory");
+
+    MatrixDatabase database;
+    database.setProfileDirectory(profileDirectory.path());
+    if (!database.openForAccount(QStringLiteral("https://example.org"),
+            QStringLiteral("@room-batch:example.org")))
+        return fail("could not open temporary room-metadata database");
+
+    const QString roomId = QStringLiteral("!room-batch:example.org");
+    MatrixRoomSyncMetadata room;
+    room.roomId = roomId;
+    room.name = QStringLiteral("Batch room");
+    room.membership = QStringLiteral("join");
+    room.isEncrypted = true;
+    room.encryptionStateKnown = true;
+    room.prevBatch = QStringLiteral("s_batch_1");
+    room.limited = true;
+    room.accountData.insert(QStringLiteral("m.tag"), QByteArrayLiteral("{}"));
+    if (!database.saveRoomSyncMetadataBatch({room}))
+        return fail("could not persist a batched room metadata entry");
+
+    QMap<QString, QString> prevBatches;
+    QMap<QString, bool> limited;
+    if (!database.loadRoomTimelineBoundaries({roomId}, prevBatches, limited) ||
+        prevBatches.value(roomId) != room.prevBatch || !limited.value(roomId, false))
+        return fail("batched room metadata must persist the timeline boundary");
+    bool foundRoom = false;
+    for (const MatrixStoredRoom &stored : database.roomStates()) {
+        if (stored.roomId != roomId)
+            continue;
+        foundRoom = true;
+        if (stored.name != room.name || !stored.isEncrypted)
+            return fail("batched room metadata must persist room state");
+    }
+    if (!foundRoom)
+        return fail("batched room metadata entry was not stored");
+
+    QList<MatrixRoomSyncMetadata> emptyBatch;
+    if (!database.saveRoomSyncMetadataBatch(emptyBatch))
+        return fail("an empty batched room metadata request must succeed");
+
+    database.close();
+    return 0;
+}
+
+int runBatchedSyncStateTest()
+{
+    QTemporaryDir profileDirectory;
+    if (!profileDirectory.isValid())
+        return fail("could not create temporary sync-state profile directory");
+
+    MatrixDatabase database;
+    database.setProfileDirectory(profileDirectory.path());
+    if (!database.openForAccount(QStringLiteral("https://example.org"),
+            QStringLiteral("@sync-state:example.org")))
+        return fail("could not open temporary sync-state database");
+
+    const QString roomId = QStringLiteral("!sync-state:example.org");
+    const QString userId = QStringLiteral("@alice:example.org");
+    if (!database.saveRoomMemberHistory(roomId, userId, QStringLiteral("join"),
+            QStringLiteral("Alice"), QString(), 1000, QStringLiteral("$old")))
+        return fail("could not seed member history for batched sync-state test");
+
+    QMap<QString, QSet<QString>> requests;
+    requests[roomId].insert(userId);
+    QMap<QString, QMap<QString, QList<MatrixMemberDisplayNameVersion>>> histories;
+    if (!database.historicalMemberDisplayNameHistoryBatch(requests, histories) ||
+        histories.value(roomId).value(userId).size() != 1 ||
+        histories.value(roomId).value(userId).first().displayName != QStringLiteral("Alice"))
+        return fail("batched historical member-name load must return stored versions");
+
+    MatrixSyncStateBatch batch;
+    MatrixSyncRoomType typeUpdate;
+    typeUpdate.roomId = roomId;
+    typeUpdate.roomType = QStringLiteral("m.room.type");
+    typeUpdate.roomVersion = QStringLiteral("11");
+    batch.roomTypes.append(typeUpdate);
+    MatrixSyncMember memberUpdate;
+    memberUpdate.roomId = roomId;
+    memberUpdate.userId = userId;
+    memberUpdate.membership = QStringLiteral("join");
+    memberUpdate.displayName = QStringLiteral("Alice");
+    memberUpdate.eventId = QStringLiteral("$new");
+    memberUpdate.timestamp = 2000;
+    batch.members.append(memberUpdate);
+    MatrixSyncReceipt receiptUpdate;
+    receiptUpdate.roomId = roomId;
+    receiptUpdate.userId = userId;
+    receiptUpdate.eventId = QStringLiteral("$new");
+    receiptUpdate.receiptType = QStringLiteral("m.read");
+    receiptUpdate.timestamp = 2000;
+    batch.receipts.append(receiptUpdate);
+    if (!database.saveSyncStateBatch(batch))
+        return fail("could not persist a batched sync-state update");
+    if (database.historicalMemberDisplayName(roomId, userId, 2500) != QStringLiteral("Alice"))
+        return fail("batched sync-state write must preserve member history");
+
+    MatrixSyncStateBatch emptyBatch;
+    if (!database.saveSyncStateBatch(emptyBatch))
+        return fail("an empty batched sync-state request must succeed");
+
+    database.close();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -603,7 +815,13 @@ int main(int argc, char **argv)
     const int encryptedQueryResult = runPendingEncryptedEventQueryTest();
     const int decryptedMegolmPersistenceResult = runDecryptedMegolmPersistenceTest();
     const int batchedDeviceKeysResult = runBatchedDeviceKeysTest();
+    const int batchedMegolmResult = runBatchedMegolmPersistenceTest();
+    const int batchedMegolmInvalidEntryResult = runBatchedMegolmInvalidEntryTest();
+    const int batchedRoomMetadataResult = runBatchedRoomMetadataTest();
+    const int batchedSyncStateResult = runBatchedSyncStateTest();
     return backupResult == 0 && paginationResult == 0 && backfillResult == 0 &&
         encryptedQueryResult == 0 && decryptedMegolmPersistenceResult == 0 &&
-        batchedDeviceKeysResult == 0 ? 0 : 1;
+        batchedDeviceKeysResult == 0 && batchedMegolmResult == 0 &&
+        batchedMegolmInvalidEntryResult == 0 && batchedRoomMetadataResult == 0 &&
+        batchedSyncStateResult == 0 ? 0 : 1;
 }

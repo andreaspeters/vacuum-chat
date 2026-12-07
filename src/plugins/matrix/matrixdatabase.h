@@ -7,6 +7,9 @@
 #include <QSqlDatabase>
 #include <QDateTime>
 #include <QMap>
+#include <QByteArray>
+#include <QList>
+#include <QSet>
 
 // Timeline Event: protocol-neutral structure for room timeline events
 struct MatrixTimelineEvent {
@@ -32,6 +35,66 @@ struct MatrixOutboxEntry
     QString transactionId;
     QString body;
     QString status;
+};
+
+// One decrypted Megolm event to persist as part of a sync batch.
+struct MatrixMegolmDecryption {
+    QString sessionId;
+    quint32 messageIndex = 0;
+    QString eventId;
+    QString roomId;
+    QString senderKey;
+    QByteArray pickle;
+    QString claimedEd25519;
+    QString forwardingChainJson;
+    bool replayDetected = false;
+    bool persisted = false;
+};
+
+// Room metadata collected during one sync and persisted in a single batch.
+struct MatrixRoomSyncMetadata {
+    QString roomId;
+    QString name;
+    QString topic;
+    QString avatarUrl;
+    QString membership;
+    bool isDirect = false;
+    bool isEncrypted = false;
+    bool encryptionStateKnown = false;
+    QString replacementRoomId;
+    QString prevBatch;
+    bool limited = false;
+    QMap<QString, QByteArray> accountData;
+};
+
+struct MatrixSyncRoomType {
+    QString roomId;
+    QString roomType;
+    QString roomVersion;
+};
+
+struct MatrixSyncMember {
+    QString roomId;
+    QString userId;
+    QString membership;
+    QString displayName;
+    QString avatarUrl;
+    QString eventId;
+    qint64 timestamp = 0;
+};
+
+struct MatrixSyncReceipt {
+    QString roomId;
+    QString userId;
+    QString eventId;
+    QString receiptType;
+    qint64 timestamp = 0;
+};
+
+struct MatrixSyncStateBatch {
+    QList<MatrixSyncRoomType> roomTypes;
+    QList<MatrixSyncMember> members;
+    QList<MatrixSyncReceipt> receipts;
 };
 
 struct MatrixStoredRoom
@@ -102,7 +165,9 @@ public:
     bool loadMegolmSessions(const QStringList &sessionIds,
                             QMap<QString, QString> &roomIds,
                             QMap<QString, QString> &senderKeys,
-                            QMap<QString, QByteArray> &pickles);
+                            QMap<QString, QByteArray> &pickles,
+                            QMap<QString, QString> *claimedEd25519 = nullptr,
+                            QMap<QString, QString> *forwardingChainJson = nullptr);
     // Event deduplication and ordering
     bool hasEvent(const QString &roomId, const QString &eventId) const;
     QList<MatrixTimelineEvent> getEvents(const QString &roomId, int limit = 0) const;
@@ -134,6 +199,11 @@ public:
                                   bool limited);
     bool loadRoomTimelineBoundary(const QString &roomId, QString &prevBatch,
                                   bool &limited) const;
+    bool loadRoomTimelineBoundaries(const QStringList &roomIds,
+                                    QMap<QString, QString> &prevBatches,
+                                    QMap<QString, bool> &limited) const;
+    bool saveRoomSyncMetadataBatch(const QList<MatrixRoomSyncMetadata> &rooms);
+    bool saveSyncStateBatch(const MatrixSyncStateBatch &batch);
     bool saveRoomMember(const QString &roomId, const QString &userId, const QString &membership,
                         const QString &displayName, const QString &avatarUrl,
                         const QString &eventId);
@@ -146,6 +216,9 @@ public:
                                         qint64 timestamp) const;
     QList<MatrixMemberDisplayNameVersion> historicalMemberDisplayNameHistory(
         const QString &roomId, const QString &userId) const;
+    bool historicalMemberDisplayNameHistoryBatch(
+        const QMap<QString, QSet<QString>> &requests,
+        QMap<QString, QMap<QString, QList<MatrixMemberDisplayNameVersion>>> &histories) const;
     bool saveDirectRooms(const QSet<QString> &roomIds);
     QSet<QString> directRooms() const;
     bool setReadMarkers(const QString &roomId, const QString &fullyReadEventId, const QString &readEventId);
@@ -174,6 +247,7 @@ public:
                                     const QString &eventId, const QString &roomId,
                                     const QString &senderKey, const QByteArray &pickle,
                                     bool &replayDetected);
+    bool persistDecryptedMegolmEvents(QList<MatrixMegolmDecryption> &events);
     bool removeMegolmSession(const QString &sessionId);
     bool saveOutboundMegolmSession(const QString &roomId, const QString &sessionId,
                                    const QByteArray &pickle, qint64 createdAt = 0);

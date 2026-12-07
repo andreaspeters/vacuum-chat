@@ -44,6 +44,19 @@ public:
         return std::prev(afterTimestamp)->displayName;
     }
 
+    void prime(const QString &roomId, const QString &userId,
+               const QList<MatrixMemberDisplayNameVersion> &versions)
+    {
+        Entry &entry = FEntries[roomId][userId];
+        entry.loaded = true;
+        entry.versions = versions;
+        std::stable_sort(entry.versions.begin(), entry.versions.end(),
+            [](const MatrixMemberDisplayNameVersion &left,
+               const MatrixMemberDisplayNameVersion &right) {
+                return left.validFrom < right.validFrom;
+            });
+    }
+
 private:
     struct Entry
     {

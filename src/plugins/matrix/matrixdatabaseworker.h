@@ -34,7 +34,9 @@ public slots:
     bool loadMegolmSessions(const QStringList &sessionIds,
                             QMap<QString, QString> &roomIds,
                             QMap<QString, QString> &senderKeys,
-                            QMap<QString, QByteArray> &pickles);
+                            QMap<QString, QByteArray> &pickles,
+                            QMap<QString, QString> *claimedEd25519 = nullptr,
+                            QMap<QString, QString> *forwardingChainJson = nullptr);
     QList<MatrixCachedRoom> loadPersistedRooms();
     QSet<QString> directRooms() const;
     QList<MatrixTimelineEvent> events(const QString &roomId) const;

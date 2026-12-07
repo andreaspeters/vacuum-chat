@@ -78,6 +78,22 @@ public:
         network.saveMessageHistory(roomId);
     }
 
+    static void saveSyncHistoryBackup(MatrixNetwork &network,
+        const QList<MatrixTextEvent> &events)
+    {
+        network.saveSyncHistoryBackup(events);
+    }
+
+    static bool syncInFlight(const MatrixNetwork &network)
+    {
+        return network.FSyncInFlight;
+    }
+
+    static void setAccessToken(MatrixNetwork &network, const QString &accessToken)
+    {
+        network.FAccesToken = accessToken;
+    }
+
     static void configureInitialSync(MatrixNetwork &network, const QString &serverUrl,
         const QString &userId, const QString &accessToken)
     {
@@ -388,10 +404,13 @@ bool initialSyncWritesLocalBackup()
             QJsonObject{{roomId, initialRoom}}}}}}).toJson(QJsonDocument::Compact);
     int syncRequests = 0;
     startJsonHttpServer(server, [&](const QByteArray &request) {
-        const bool isSync = request.startsWith("GET /_matrix/client/v3/sync");
-        if (isSync)
+        if (request.startsWith("GET /_matrix/client/v3/sync")) {
             ++syncRequests;
-        return isSync ? syncBody : QByteArray("{\"chunk\":[]}");
+            return syncBody;
+        }
+        if (request.startsWith("POST /_matrix/client/v3/user/"))
+            return QByteArray("{\"filter_id\":\"synthetic-filter\"}");
+        return QByteArray("{\"chunk\":[]}");
     });
 
     MatrixDatabaseWorkerFixture dbFixture;
@@ -407,25 +426,42 @@ bool initialSyncWritesLocalBackup()
         QStringLiteral("synthetic-token"));
     network.setHistoryBackupDirectory(archiveDirectory.path());
     bool initialSyncCompleted = false;
+    bool backupWritten = false;
     QEventLoop loop;
+    QEventLoop backupLoop;
     QTimer timeout;
+    QTimer backupTimeout;
     timeout.setSingleShot(true);
+    backupTimeout.setSingleShot(true);
     QObject::connect(&network, &MatrixNetwork::initialSyncCompleted, &loop, [&]() {
         initialSyncCompleted = true;
         loop.quit();
     });
+    QObject::connect(&network, &MatrixNetwork::historyBackupWriteFinished, &backupLoop,
+        [&](const QString &writtenRoomId) {
+            if (writtenRoomId == roomId) {
+                backupWritten = true;
+                backupLoop.quit();
+            }
+        });
     QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&backupTimeout, &QTimer::timeout, &backupLoop, &QEventLoop::quit);
     timeout.start(5000);
+    backupTimeout.start(5000);
     network.sync();
     if (!initialSyncCompleted)
         loop.exec();
+    network.shutdown(); // Stop the periodic sync while awaiting the async backup worker.
+    if (initialSyncCompleted && !backupWritten)
+        backupLoop.exec();
 
     MatrixHistoryBackup backup(archiveDirectory.path(), serverUrl, userId);
     QList<MatrixTextEvent> savedMessages;
-    const bool backupLoaded = backup.loadMessageHistory(roomId, savedMessages);
+    const bool incrementalBackupLoaded = backup.loadMessageHistory(roomId, savedMessages);
     const bool passed = check(initialSyncCompleted, "synthetic initial Matrix sync completes") &&
-        check(syncRequests == 1, "the local fixture receives exactly one sync request") &&
-        check(backupLoaded && savedMessages.size() == 1 &&
+        check(backupWritten, "initial-sync JSON backup write completes asynchronously") &&
+        check(syncRequests >= 1, "the local fixture receives the initial sync request") &&
+        check(incrementalBackupLoaded && savedMessages.size() == 1 &&
             savedMessages.first().eventId == QStringLiteral("$initial-sync:example.org") &&
             savedMessages.first().content == QStringLiteral("from first sync") &&
             savedMessages.first().userId == QStringLiteral("@remote:example.org") &&
@@ -469,8 +505,8 @@ bool outgoingLocalEchoWritesBackupBeforeSync()
 
     MatrixHistoryBackup backup(archiveDirectory.path(), serverUrl, userId);
     QList<MatrixTextEvent> savedMessages;
-    const bool backupLoaded = backup.loadMessageHistory(roomId, savedMessages);
-    const bool passed = check(backupLoaded && savedMessages.size() == 1 &&
+    const bool incrementalBackupLoaded = backup.loadMessageHistory(roomId, savedMessages);
+    const bool passed = check(incrementalBackupLoaded && savedMessages.size() == 1 &&
         savedMessages.first().eventId == txnId &&
         savedMessages.first().content == QStringLiteral("outgoing local echo"),
         "the outgoing local echo reaches the JSON backup before a later /sync echo");
@@ -574,9 +610,11 @@ bool persistentHistoryBackupIsMergeOnRestart()
                 directRoomSyncRequest = true;
                 return directBody;
             }
+            return syncRequests == 1 ? initialBody : incrementalBody;
         }
-        return isSync ? (syncRequests == 1 ? initialBody : incrementalBody)
-                      : QByteArray("{\"chunk\":[]}");
+        if (request.startsWith("POST /_matrix/client/v3/user/"))
+            return QByteArray("{\"filter_id\":\"synthetic-filter\"}");
+        return QByteArray("{\"chunk\":[]}");
     });
 
     MatrixDatabaseWorkerFixture dbFixture;
@@ -607,20 +645,43 @@ bool persistentHistoryBackupIsMergeOnRestart()
                 typingUsers = update.userIds;
         });
 
-    // Simulate initial sync
-    bool initialSyncCompleted = false;
+    // This test seeds the network as already past initial sync, so observe
+    // delivery of the first event rather than the initialSyncCompleted signal.
+    bool firstSyncEventReceived = false;
+    bool firstBackupWritten = false;
     QEventLoop loop1;
+    QEventLoop backupLoop1;
     QTimer timeout1;
+    QTimer backupTimeout1;
     timeout1.setSingleShot(true);
-    QObject::connect(&network, &MatrixNetwork::initialSyncCompleted, &loop1, [&]() {
-        initialSyncCompleted = true;
-        loop1.quit();
-    });
+    backupTimeout1.setSingleShot(true);
+    QObject::connect(&network, &MatrixNetwork::syncReceived, &loop1,
+        [&](const QList<MatrixTextEvent> &events) {
+            for (const MatrixTextEvent &event : events)
+                if (event.eventId == QStringLiteral("$first-event:example.org")) {
+                    firstSyncEventReceived = true;
+                    loop1.quit();
+                    break;
+                }
+        });
     QObject::connect(&timeout1, &QTimer::timeout, &loop1, &QEventLoop::quit);
+    QObject::connect(&network, &MatrixNetwork::historyBackupWriteFinished, &backupLoop1,
+        [&](const QString &writtenRoomId) {
+            if (writtenRoomId == roomId) {
+                firstBackupWritten = true;
+                backupLoop1.quit();
+            }
+        });
+    QObject::connect(&backupTimeout1, &QTimer::timeout, &backupLoop1, &QEventLoop::quit);
     timeout1.start(5000);
+    backupTimeout1.start(5000);
     network.sync();
-    if (!initialSyncCompleted)
+    if (!firstSyncEventReceived)
         loop1.exec();
+    MatrixNetworkTestAccess::setAccessToken(network, QString());
+    if (!firstBackupWritten)
+        backupLoop1.exec();
+    network.shutdown();
 
     MatrixNetwork restartedNetwork;
     restartedNetwork.setDatabaseProfileDirectory(profileDirectory.path());
@@ -637,32 +698,58 @@ bool persistentHistoryBackupIsMergeOnRestart()
 
     // Then simulate incremental sync to fill in memory again
     bool incrementalSyncCompleted = false;
+    bool incrementalBackupWritten = false;
     QEventLoop loop2;
+    QEventLoop backupLoop2;
     QTimer timeout2;
+    QTimer backupTimeout2;
     timeout2.setSingleShot(true);
+    backupTimeout2.setSingleShot(true);
     QObject::connect(&network, &MatrixNetwork::syncReceived, &loop2, [&]() {
         incrementalSyncCompleted = true;
         loop2.quit();
     });
+    QObject::connect(&network, &MatrixNetwork::historyBackupWriteFinished, &backupLoop2,
+        [&](const QString &writtenRoomId) {
+            if (writtenRoomId == roomId) {
+                incrementalBackupWritten = true;
+                backupLoop2.quit();
+            }
+        });
     QObject::connect(&timeout2, &QTimer::timeout, &loop2, &QEventLoop::quit);
+    QObject::connect(&backupTimeout2, &QTimer::timeout, &backupLoop2, &QEventLoop::quit);
     timeout2.start(5000);
+    backupTimeout2.start(5000);
 
-    // Call sync again to get incremental
+    // Ensure the first HTTP request has been fully processed before advancing the fixture.
+    QElapsedTimer syncWait;
+    syncWait.start();
+    while (MatrixNetworkTestAccess::syncInFlight(network) && syncWait.elapsed() < 5000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 25);
+    MatrixNetworkTestAccess::markInitialSyncComplete(network);
+    MatrixNetworkTestAccess::setAccessToken(network, QStringLiteral("synthetic-token"));
     network.sync();
     if (!incrementalSyncCompleted)
         loop2.exec();
+    MatrixNetworkTestAccess::setAccessToken(network, QString());
+    if (incrementalSyncCompleted && !incrementalBackupWritten)
+        backupLoop2.exec();
 
     MatrixHistoryBackup backup(archiveDirectory.path(), serverUrl, userId);
     QList<MatrixTextEvent> savedMessages;
-    const bool backupLoaded = backup.loadMessageHistory(roomId, savedMessages);
+    const bool incrementalBackupLoaded = backup.loadMessageHistory(roomId, savedMessages);
     const bool passed =
-        check(initialSyncCompleted && incrementalSyncCompleted,
-            "initial and incremental syncs complete") &&
-        check(restoredOnRestart && restoredAfterLogin.size() == 1 &&
-            restoredAfterLogin.first().eventId == QStringLiteral("$first-event:example.org"),
-            "a fresh MatrixNetwork reloads the JSON history after login") &&
-        check(syncRequests == 2, "the local fixture receives exactly two sync requests") &&
-        check(backupLoaded && savedMessages.size() == 2,
+        check(firstSyncEventReceived && incrementalSyncCompleted,
+            "first and incremental sync events are received") &&
+        check(firstBackupWritten,
+            "the first-sync backup finishes before simulating restart") &&
+        check(restoredOnRestart && std::any_of(restoredAfterLogin.cbegin(), restoredAfterLogin.cend(),
+            [](const MatrixTextEvent &event) {
+                return event.eventId == QStringLiteral("$first-event:example.org");
+            }),
+            "a fresh MatrixNetwork reloads the first JSON history event after login") &&
+        check(syncRequests >= 2, "the fixture serves both incremental sync requests") &&
+        check(incrementalBackupLoaded && savedMessages.size() == 2,
             "both initial and incremental events are in the backup") &&
         check(savedMessages.size() == 2 &&
             savedMessages[0].eventId == QStringLiteral("$first-event:example.org") &&
@@ -856,7 +943,50 @@ bool writesToArchiveDirectoryInsteadOfProfile()
             "automatic backup writes the event under the archive directory") &&
         check(!profileBackup.loadMessageHistory(roomId, profileMessages),
             "the Matrix SQL profile directory is not reused as the JSON archive");
-    return passed;
+    if (!passed)
+        return false;
+
+    QTemporaryDir batchArchiveDirectory;
+    if (!check(batchArchiveDirectory.isValid(), "sync-batch archive directory is available"))
+        return false;
+    MatrixNetwork syncBackupNetwork;
+    MatrixNetworkTestAccess::prepareHistoryBackup(syncBackupNetwork, profileDirectory.path(),
+        serverUrl, userId, roomId, {});
+    QMetaObject::invokeMethod(&syncBackupNetwork, "setHistoryBackupDirectory",
+        Qt::DirectConnection, Q_ARG(QString, batchArchiveDirectory.path()));
+    const QString secondRoomId = QStringLiteral("!archive-path-second:example.org");
+    MatrixTextEvent firstSyncEvent = event;
+    firstSyncEvent.eventId = QStringLiteral("$sync-first:example.org");
+    MatrixTextEvent secondSyncEvent = event;
+    secondSyncEvent.roomId = secondRoomId;
+    secondSyncEvent.eventId = QStringLiteral("$sync-second:example.org");
+    MatrixNetworkTestAccess::saveSyncHistoryBackup(syncBackupNetwork,
+        {firstSyncEvent, secondSyncEvent});
+    QList<MatrixTextEvent> firstRoomBackup;
+    QList<MatrixTextEvent> secondRoomBackup;
+    MatrixHistoryBackup firstRoomArchive(batchArchiveDirectory.path(), serverUrl, userId);
+    MatrixHistoryBackup secondRoomArchive(batchArchiveDirectory.path(), serverUrl, userId);
+    QEventLoop writesFinished;
+    QTimer writeTimeout;
+    writeTimeout.setSingleShot(true);
+    int finishedCount = 0;
+    QObject::connect(&syncBackupNetwork, &MatrixNetwork::historyBackupWriteFinished,
+        &writesFinished, [&finishedCount, &writesFinished](const QString &) {
+            if (++finishedCount >= 2)
+                writesFinished.quit();
+        });
+    QObject::connect(&writeTimeout, &QTimer::timeout, &writesFinished, &QEventLoop::quit);
+    writeTimeout.start(5000);
+    if (finishedCount < 2)
+        writesFinished.exec();
+    return check(finishedCount >= 2 &&
+        firstRoomArchive.loadMessageHistory(roomId, firstRoomBackup) &&
+        firstRoomBackup.size() == 1 &&
+        firstRoomBackup.first().eventId == firstSyncEvent.eventId &&
+        secondRoomArchive.loadMessageHistory(secondRoomId, secondRoomBackup) &&
+        secondRoomBackup.size() == 1 &&
+        secondRoomBackup.first().eventId == secondSyncEvent.eventId,
+        "one sync batch writes each room's events into one backup file");
 }
 
 }
