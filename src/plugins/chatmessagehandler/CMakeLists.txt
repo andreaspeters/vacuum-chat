@@ -27,6 +27,13 @@ if (BUILD_TESTING)
 		"${CMAKE_CURRENT_SOURCE_DIR}")
 	target_compile_features(chatmessagehandler_matrix_image_size_tests PRIVATE cxx_std_11)
 	target_link_libraries(chatmessagehandler_matrix_image_size_tests PRIVATE Qt6::Core)
+	add_executable(chatmessagehandler_zoom_tests EXCLUDE_FROM_ALL
+		${CHATMESSAGEHANDLER_TEST_SOURCE_DIR}/scaledimagelabel_test.cpp)
+	target_include_directories(chatmessagehandler_zoom_tests PRIVATE
+		"${CMAKE_CURRENT_SOURCE_DIR}")
+	target_compile_features(chatmessagehandler_zoom_tests PRIVATE cxx_std_11)
+	target_link_libraries(chatmessagehandler_zoom_tests PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+	add_test(NAME chatmessagehandler_zoom_tests COMMAND chatmessagehandler_zoom_tests)
 	add_executable(chatmessagehandler_matrix_history_tests EXCLUDE_FROM_ALL
 		${CHATMESSAGEHANDLER_TEST_SOURCE_DIR}/protocolmessagehistory_test.cpp)
 	target_include_directories(chatmessagehandler_matrix_history_tests PRIVATE

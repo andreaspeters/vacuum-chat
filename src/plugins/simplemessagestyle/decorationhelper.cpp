@@ -1,5 +1,7 @@
 #include "decorationhelper.h"
 
+#include <interfaces/matriximagedisplaymetrics.h>
+
 #include <QTextBlockFormat>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -148,8 +150,8 @@ bool DecorationHelper::updateImageFormatForResource(QTextDocument &document,
         return false;
 
     const bool matrixImage = resourceUrl.scheme() == QStringLiteral("vacuum-matrix-image");
-    const int widthLimit = matrixImage ? 200 :
-        (availableWidth > 0 ? qMin(300, qMax(1, availableWidth / 2)) : 300);
+    const int widthLimit = matrixImage ? MATRIX_IMAGE_DISPLAY_WIDTH :
+        (availableWidth > 0 ? qMin(MATRIX_IMAGE_DISPLAY_WIDTH, qMax(1, availableWidth / 2)) : MATRIX_IMAGE_DISPLAY_WIDTH);
     const qreal scale = matrixImage
         ? qreal(widthLimit) / sourceImageSize.width()
         : qMin(qreal(1.0), qreal(widthLimit) / sourceImageSize.width());

@@ -4,6 +4,7 @@
 #include "protocolmessagehistory.h"
 #include "roomsidebarstate.h"
 #include "matriximagedisplay.h"
+#include "scaledimagelabel.h"
 #include <interfaces/iemoticons.h>
 #include <interfaces/iprotocolcapabilities.h>
 #include <interfaces/iprotocolhistoryviewer.h>
@@ -73,56 +74,24 @@ static void notifyImageResourceUpdated(QTextEdit *view, const QUrl &resourceUrl)
 		emit browser->resourceUpdated(resourceUrl);
 }
 
-class ScaledImageLabel final : public QLabel
-{
-public:
-	explicit ScaledImageLabel(QWidget *parent = nullptr) : QLabel(parent)
-	{
-		setAlignment(Qt::AlignCenter);
-		setMinimumSize(1, 1);
-		setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
-	}
-
-	void setSourceImage(const QImage &image)
-	{
-		FSourceImage = image;
-		updatePixmap();
-	}
-
-protected:
-	void resizeEvent(QResizeEvent *event) override
-	{
-		QLabel::resizeEvent(event);
-		updatePixmap();
-	}
-
-private:
-	void updatePixmap()
-	{
-		if (FSourceImage.isNull() || width() <= 0 || height() <= 0)
-			return;
-		const QSize scaledSize = MatrixImageDisplay::sizeForViewer(FSourceImage.size(), contentsRect().size());
-		if (!scaledSize.isEmpty())
-			setPixmap(QPixmap::fromImage(FSourceImage.scaled(scaledSize,
-				Qt::KeepAspectRatio, Qt::SmoothTransformation)));
-	}
-
-	QImage FSourceImage;
-};
-
 class ProtocolImageViewerDialog final : public QDialog
 {
 public:
-	ProtocolImageViewerDialog(const QImage &image, const QString &sourcePath, QWidget *parent)
+	ProtocolImageViewerDialog(const QImage &image, const QString &sourcePath,
+		const QSize &chatWindowSize, QWidget *parent)
 		: QDialog(parent), FImage(image), FSourcePath(sourcePath)
 	{
 		setWindowFlag(Qt::Window, true);
 		setAttribute(Qt::WA_DeleteOnClose, true);
 		setWindowTitle(QCoreApplication::translate("ChatMessageHandler", "Image"));
 		auto *layout = new QVBoxLayout(this);
-		FImageLabel = new ScaledImageLabel(this);
+		FScrollArea = new QScrollArea(this);
+		FScrollArea->setWidgetResizable(false);
+		FScrollArea->setAlignment(Qt::AlignCenter);
+		FImageLabel = new ScaledImageLabel(FScrollArea);
 		FImageLabel->setSourceImage(FImage);
-		layout->addWidget(FImageLabel, 1);
+		FScrollArea->setWidget(FImageLabel);
+		layout->addWidget(FScrollArea, 1);
 		auto *buttons = new QHBoxLayout();
 		buttons->addStretch();
 		auto *saveButton = new QPushButton(QCoreApplication::translate("ChatMessageHandler", "Save image"), this);
@@ -132,7 +101,15 @@ public:
 		layout->addLayout(buttons);
 		QObject::connect(saveButton, &QPushButton::clicked, this, [this]() { saveImage(); });
 		QObject::connect(closeButton, &QPushButton::clicked, this, &QDialog::close);
-		resize(MatrixImageDisplay::initialViewerSize(FImage.size()));
+		resize(MatrixImageDisplay::initialViewerSize(chatWindowSize));
+	}
+
+protected:
+	void resizeEvent(QResizeEvent *event) override
+	{
+		QDialog::resizeEvent(event);
+		if (FScrollArea && FImageLabel)
+			FImageLabel->setViewportSize(FScrollArea->size());
 	}
 
 private:
@@ -151,8 +128,17 @@ private:
 
 	QImage FImage;
 	QString FSourcePath;
+	QScrollArea *FScrollArea = nullptr;
 	ScaledImageLabel *FImageLabel = nullptr;
 };
+
+static QSize protocolChatWindowSize(QWidget *chatWidget)
+{
+	if (!chatWidget)
+		return QSize();
+	QWidget *topLevel = chatWidget->window();
+	return (topLevel ? topLevel : chatWidget)->size();
+}
 
 static QString protocolImageResourceUrl(const QString &streamId, const QString &conversationId,
 	const QString &messageId, const QString &filePath)
@@ -2846,7 +2832,9 @@ void ChatMessageHandler::onProtocolUrlClicked(const QUrl &AUrl)
 		const QString sourcePath = message.metadata().value(QStringLiteral("file_path")).toString();
 		const QImage image = message.metadata().value(QStringLiteral("decoded_image")).value<QImage>();
 		if (!image.isNull()) {
-			auto *viewer = new ProtocolImageViewerDialog(image, sourcePath, window->instance());
+			QWidget *chatWidget = qobject_cast<QWidget *>(window->instance());
+			auto *viewer = new ProtocolImageViewerDialog(image, sourcePath,
+				protocolChatWindowSize(chatWidget), chatWidget);
 			viewer->show();
 			return;
 		}
@@ -2859,8 +2847,9 @@ void ChatMessageHandler::onProtocolUrlClicked(const QUrl &AUrl)
 		scheduler->loadFile(sourcePath, this, [guardedWindow, sourcePath](const QImage &loadedImage) {
 			if (!guardedWindow || loadedImage.isNull())
 				return;
+			QWidget *chatWidget = qobject_cast<QWidget *>(guardedWindow.data());
 			auto *viewer = new ProtocolImageViewerDialog(loadedImage, sourcePath,
-				qobject_cast<QWidget *>(guardedWindow.data()));
+				protocolChatWindowSize(chatWidget), chatWidget);
 			viewer->show();
 		});
 		return;

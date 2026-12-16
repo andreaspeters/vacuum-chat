@@ -1,6 +1,8 @@
 #ifndef MATRIXIMAGEDISPLAY_H
 #define MATRIXIMAGEDISPLAY_H
 
+#include <interfaces/matriximagedisplaymetrics.h>
+
 #include <QSize>
 #include <QUrl>
 #include <QUrlQuery>
@@ -14,7 +16,7 @@ inline QSize sizeForDisplay(const QSize &sourceSize, int availableWidth)
 	if (sourceSize.width() <= 0 || sourceSize.height() <= 0)
 		return QSize();
 
-	constexpr int displayWidth = 200;
+	constexpr int displayWidth = MATRIX_IMAGE_DISPLAY_WIDTH;
 	const int displayHeight = qMax(1, qRound(
 		qreal(sourceSize.height()) * displayWidth / sourceSize.width()));
 	return QSize(displayWidth, displayHeight);
@@ -28,13 +30,33 @@ inline QSize sizeForViewer(const QSize &sourceSize, const QSize &availableSize)
 	return sourceSize.scaled(availableSize, Qt::KeepAspectRatio);
 }
 
-inline QSize initialViewerSize(const QSize &sourceSize)
+inline QSize sizeForViewerFitHeight(const QSize &sourceSize, int availableHeight)
 {
-	if (sourceSize.width() <= 0 || sourceSize.height() <= 0)
+	if (sourceSize.width() <= 0 || sourceSize.height() <= 0 || availableHeight <= 0)
+		return QSize();
+	return QSize(qMax(1, qRound(qreal(sourceSize.width()) * availableHeight /
+		sourceSize.height())), availableHeight);
+}
+
+inline QSize initialViewerSize(const QSize &chatWindowSize)
+{
+	if (chatWindowSize.width() <= 0 || chatWindowSize.height() <= 0)
 		return QSize(320, 240);
-	const QSize imageSize = sourceSize.scaled(QSize(480, 320), Qt::KeepAspectRatio);
-	return QSize(qBound(220, imageSize.width() + 20, 500),
-		qBound(180, imageSize.height() + 80, 400));
+	return QSize(qMax(1, chatWindowSize.width() / 2),
+		qMax(1, chatWindowSize.height() / 2));
+}
+
+inline qreal clampZoom(qreal zoom)
+{
+	return qBound<qreal>(0.1, zoom, 10.0);
+}
+
+inline QSize zoomedSize(const QSize &baseSize, qreal zoom)
+{
+	if (baseSize.width() <= 0 || baseSize.height() <= 0)
+		return QSize();
+	return QSize(qMax(1, qRound(baseSize.width() * zoom)),
+		qMax(1, qRound(baseSize.height() * zoom)));
 }
 
 inline QUrl viewerUrl(const QString &conversationId, const QString &messageId)
