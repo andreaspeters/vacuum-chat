@@ -71,6 +71,37 @@ QList<MatrixCachedRoom> MatrixDatabaseWorker::loadPersistedRooms()
     return loadCachedRooms(FDatabase, true);
 }
 
+bool MatrixDatabaseWorker::loadAccountRestoreState(QList<MatrixCachedRoom> &rooms,
+    QSet<QString> &directRoomIds, QString &nextBatchValue, QString &syncFilterValue,
+    QStringList &timelineRoomIds)
+{
+    QList<MatrixStoredRoom> storedRooms;
+    QMap<QString, QList<MatrixStoredMember>> membersByRoom;
+    QMap<QString, QString> previousBatches;
+    QMap<QString, bool> limitedByRoom;
+    syncFilterValue.clear();
+    if (!FDatabase.loadAccountRestoreState(storedRooms, membersByRoom, previousBatches,
+            limitedByRoom, directRoomIds, nextBatchValue, syncFilterValue, timelineRoomIds)) {
+        rooms.clear();
+        directRoomIds.clear();
+        nextBatchValue.clear();
+        syncFilterValue.clear();
+        timelineRoomIds.clear();
+        return false;
+    }
+    rooms.clear();
+    rooms.reserve(storedRooms.size());
+    for (const MatrixStoredRoom &stored : storedRooms) {
+        MatrixCachedRoom room;
+        room.room = stored;
+        room.members = membersByRoom.value(stored.roomId);
+        room.previousBatch = previousBatches.value(stored.roomId);
+        room.limited = limitedByRoom.value(stored.roomId);
+        rooms.append(std::move(room));
+    }
+    return true;
+}
+
 QSet<QString> MatrixDatabaseWorker::directRooms() const
 {
     return FDatabase.directRooms();
@@ -114,6 +145,18 @@ bool MatrixDatabaseWorker::checkAndSaveMegolmMessageIndex(const QString &session
 {
     return FDatabase.checkAndSaveMegolmMessageIndex(sessionId, messageIndex, eventId,
                                                     replayDetected);
+}
+
+bool MatrixDatabaseWorker::loadTimelineEvent(const QString &profileDirectory,
+                                             const QString &serverUrl,
+                                             const QString &userId,
+                                             const QString &roomId,
+                                             const QString &eventId,
+                                             MatrixTimelineEvent &event)
+{
+    if (!openForAccount(profileDirectory, serverUrl, userId))
+        return false;
+    return FDatabase.loadTimelineEvent(roomId, eventId, event);
 }
 
 void MatrixDatabaseWorker::close()

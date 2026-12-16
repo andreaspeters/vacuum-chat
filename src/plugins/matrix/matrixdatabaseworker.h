@@ -38,6 +38,11 @@ public slots:
                             QMap<QString, QString> *claimedEd25519 = nullptr,
                             QMap<QString, QString> *forwardingChainJson = nullptr);
     QList<MatrixCachedRoom> loadPersistedRooms();
+    bool loadAccountRestoreState(QList<MatrixCachedRoom> &rooms,
+                                 QSet<QString> &directRoomIds,
+                                 QString &nextBatch,
+                                 QString &syncFilter,
+                                 QStringList &timelineRoomIds);
     QSet<QString> directRooms() const;
     QList<MatrixTimelineEvent> events(const QString &roomId) const;
     QList<MatrixTimelineEvent> eventsForSender(const QString &roomId,
@@ -48,6 +53,9 @@ public slots:
     bool clearNextBatch();
     bool checkAndSaveMegolmMessageIndex(const QString &sessionId, quint32 messageIndex,
                                         const QString &eventId, bool &replayDetected);
+    bool loadTimelineEvent(const QString &profileDirectory, const QString &serverUrl,
+                           const QString &userId, const QString &roomId,
+                           const QString &eventId, MatrixTimelineEvent &event);
     void close();
     void loadRooms(const QString &profileDirectory, const QString &serverUrl,
                    const QString &userId);

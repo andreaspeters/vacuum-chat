@@ -5,6 +5,7 @@
 
 #include <QString>
 #include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QDateTime>
 #include <QMap>
 #include <QByteArray>
@@ -51,6 +52,21 @@ struct MatrixMegolmDecryption {
     bool persisted = false;
 };
 
+struct MatrixInboundMegolmSession {
+    QString sessionId;
+    QString roomId;
+    QString senderKey;
+    QByteArray pickle;
+    QString claimedEd25519;
+    QString forwardingChainJson;
+};
+
+struct MatrixVerifiedDeviceTrustRequest {
+    QString userId;
+    QString deviceId;
+};
+
+
 // Room metadata collected during one sync and persisted in a single batch.
 struct MatrixRoomSyncMetadata {
     QString roomId;
@@ -58,6 +74,8 @@ struct MatrixRoomSyncMetadata {
     QString topic;
     QString avatarUrl;
     QString membership;
+    QString roomType;
+    QString roomVersion;
     bool isDirect = false;
     bool isEncrypted = false;
     bool encryptionStateKnown = false;
@@ -81,6 +99,7 @@ struct MatrixSyncMember {
     QString avatarUrl;
     QString eventId;
     qint64 timestamp = 0;
+    bool recordHistory = true;
 };
 
 struct MatrixSyncReceipt {
@@ -95,6 +114,11 @@ struct MatrixSyncStateBatch {
     QList<MatrixSyncRoomType> roomTypes;
     QList<MatrixSyncMember> members;
     QList<MatrixSyncReceipt> receipts;
+    QList<QString> departedDeviceUsers;
+    bool updateDirectRooms = false;
+    QSet<QString> directRoomIds;
+    QMap<QString, QStringList> reconcileDeviceIdsByUser;
+    QSet<QString> clearOlmSessionUsers;
 };
 
 struct MatrixStoredRoom
@@ -118,6 +142,20 @@ struct MatrixStoredMember
     QString avatarUrl;
 };
 
+struct MatrixStoredKeyRequestState
+{
+    QString roomId;
+    QString senderKey;
+    bool hasMegolmPickle = false;
+    bool requesterVerified = false;
+    bool sessionOwnerMatches = false;
+    bool requestAuthorized = false;
+    bool previouslyShared = false;
+    int previousShareIndex = -1;
+    bool requestKnown = false;
+    bool requestSaved = false;
+};
+
 // History page result for keyset pagination
 struct MatrixHistoryPageResult {
     QList<MatrixTimelineEvent> events;
@@ -129,12 +167,42 @@ Q_DECLARE_METATYPE(MatrixTimelineEvent)
 Q_DECLARE_METATYPE(QList<MatrixTimelineEvent>)
 Q_DECLARE_METATYPE(MatrixHistoryPageResult)
 
+// Prepared statements shared by all events of one write batch. Preparing the
+// same SQL once per batch avoids SQLite parse/prepare overhead per event.
+struct MatrixTimelineWriteStatements
+{
+    QSqlQuery timelineEvent;
+    QSqlQuery materializedMessage;
+    QSqlQuery timelineRelation;
+
+    explicit MatrixTimelineWriteStatements(const QSqlDatabase &database)
+        : timelineEvent(database), materializedMessage(database), timelineRelation(database)
+    {
+        timelineEvent.prepare(QStringLiteral(
+            "INSERT OR IGNORE INTO timeline_events "
+            "(room_id, event_id, event_type, sender, origin_ts, message_type, "
+            "content, metadata, sync_token) "
+            "VALUES (:room_id, :event_id, :event_type, :sender, :origin_ts, "
+            ":message_type, :content, :metadata, :sync_token)"));
+        materializedMessage.prepare(QStringLiteral(
+            "INSERT OR REPLACE INTO messages "
+            "(event_id, room_id, sender, msgtype, body, timestamp, transaction_id, send_state) "
+            "VALUES (:event_id, :room_id, :sender, :msgtype, :body, :timestamp, :transaction_id, :send_state)"));
+        timelineRelation.prepare(QStringLiteral(
+            "INSERT OR REPLACE INTO timeline_relations "
+            "(source_event_id, room_id, target_event_id, relation_type, relation_json) "
+            "VALUES (:source, :room, :target, :type, :json)"));
+    }
+};
+
 // Database singleton for Matrix account-per-room timeline persistence
 class MatrixDatabase
 {
 public:
     MatrixDatabase();
     ~MatrixDatabase();
+
+    bool isOpen() const;
 
     // Singleton access
     static MatrixDatabase &instance();
@@ -155,6 +223,10 @@ public:
                                     const QList<MatrixTimelineEvent> &events,
                                     const QString &nextPrevBatch, bool limited);
     bool persistSyncBatch(const QList<MatrixTimelineEvent> &events, const QString &nextBatch);
+    bool persistSyncBatch(QList<MatrixTimelineEvent> &events, const QString &nextBatch,
+                          const MatrixSyncStateBatch &state,
+                          const QList<MatrixRoomSyncMetadata> &rooms,
+                          QList<MatrixMegolmDecryption> &megolmEvents);
     bool beginSyncMetadataBatch();
     bool commitSyncMetadataBatch();
     void rollbackSyncMetadataBatch();
@@ -171,6 +243,8 @@ public:
     // Event deduplication and ordering
     bool hasEvent(const QString &roomId, const QString &eventId) const;
     QList<MatrixTimelineEvent> getEvents(const QString &roomId, int limit = 0) const;
+    bool loadTimelineEvent(const QString &roomId, const QString &eventId,
+                           MatrixTimelineEvent &event) const;
     QList<MatrixTimelineEvent> eventsForSender(const QString &roomId,
                                                 const QString &sender) const;
     QList<MatrixTimelineEvent> pendingEncryptedEvents(const QString &roomId,
@@ -178,6 +252,14 @@ public:
     QStringList roomIds() const;
     QList<MatrixStoredRoom> roomStates() const;
     QList<MatrixStoredMember> roomMembers(const QString &roomId) const;
+    bool loadAccountRestoreState(QList<MatrixStoredRoom> &rooms,
+                                 QMap<QString, QList<MatrixStoredMember>> &membersByRoom,
+                                 QMap<QString, QString> &previousBatches,
+                                 QMap<QString, bool> &limitedByRoom,
+                                 QSet<QString> &directRoomIds,
+                                 QString &nextBatch,
+                                 QString &syncFilter,
+                                 QStringList &timelineRoomIds);
 
     
     // Sync state
@@ -204,6 +286,9 @@ public:
                                     QMap<QString, bool> &limited) const;
     bool saveRoomSyncMetadataBatch(const QList<MatrixRoomSyncMetadata> &rooms);
     bool saveSyncStateBatch(const MatrixSyncStateBatch &batch);
+    bool persistSyncMetadataBatch(const MatrixSyncStateBatch &state,
+                                  const QList<MatrixRoomSyncMetadata> &rooms,
+                                  QList<MatrixMegolmDecryption> &megolmEvents);
     bool saveRoomMember(const QString &roomId, const QString &userId, const QString &membership,
                         const QString &displayName, const QString &avatarUrl,
                         const QString &eventId);
@@ -239,6 +324,7 @@ public:
                            const QString &senderKey, const QByteArray &pickle,
                            const QString &claimedEd25519 = QString(),
                            const QString &forwardingChainJson = QString());
+    bool saveMegolmSessionsBatch(const QList<MatrixInboundMegolmSession> &sessions);
     bool loadMegolmSession(const QString &sessionId, QString &roomId,
                            QString &senderKey, QByteArray &pickle,
                            QString *claimedEd25519 = nullptr,
@@ -264,9 +350,29 @@ public:
     bool saveKeyRequest(const QString &requestId, const QString &sender,
                         const QString &deviceId, const QString &roomId,
                         const QString &sessionId);
+    bool loadAndRegisterKeyRequest(const QString &requestId, const QString &sender,
+                                   const QString &deviceId, const QString &roomId,
+                                   const QString &sessionId, const QString &localUserId,
+                                   const QString &localCurveKey, bool requesterVerified,
+                                   MatrixStoredKeyRequestState &state);
+
     bool hasKeyRequest(const QString &requestId) const;
     bool saveDeviceKeys(const QString &userId, const QString &deviceId,
                         const QByteArray &keysJson);
+    bool loadVerificationMacKeys(const QString &userId, const QString &deviceId,
+                                 QByteArray &deviceKeysJson,
+                                 QMap<QString, QByteArray> &crossSigningKeys) const;
+    bool saveDeviceKeysBatch(const QMap<QString, QMap<QString, QByteArray>> &deviceKeysByUser,
+                             QMap<QString, QMap<QString, bool>> &keyChangedByUser,
+                             const QMap<QString, QMap<QString, QByteArray>> &crossSigningKeysByUser = {},
+                             const QMap<QString, QMap<QString, QString>> &verifiedDevicesByUser = {},
+                             const QMap<QString, QSet<QString>> &removedCrossSigningKeysByUser = {},
+                             const QMap<QString, QSet<QString>> &removedDeviceUsers = {},
+                             const QMap<QString, QStringList> &reconcileDeviceIdsByUser = {},
+                             const QSet<QString> &clearOlmSessionUsers = {});
+    bool saveDeviceKeysBatch(const QString &userId,
+                             const QMap<QString, QByteArray> &deviceKeys,
+                             QMap<QString, bool> &keyChangedByDevice);
     bool removeDeviceKeysExcept(const QString &userId, const QStringList &deviceIds);
     bool removeDeviceKeysForUser(const QString &userId);
     bool loadDeviceKeys(const QString &userId, const QString &deviceId,
@@ -276,6 +382,8 @@ public:
         const QStringList &userIds) const;
     bool deviceKeyChanged(const QString &userId, const QString &deviceId) const;
     bool isDeviceVerified(const QString &userId, const QString &deviceId) const;
+    bool deviceVerificationStates(const QList<MatrixVerifiedDeviceTrustRequest> &requests,
+                                  QList<bool> &states) const;
     bool userVerificationStates(const QStringList &userIds, QMap<QString, bool> &states) const;
     bool saveCrossSigningKey(const QString &userId, const QString &keyType,
                              const QByteArray &keyJson);
@@ -290,6 +398,16 @@ public:
                          const QString &identityKey, const QString &trustState);
     bool saveOlmSession(const QString &userId, const QString &deviceId,
                         const QString &sessionId, const QByteArray &pickle);
+    bool loadOutboundRoomKeyDeviceStates(const QStringList &userIds,
+                                         const QString &sessionId,
+                                         const QString &localUserId,
+                                         const QString &localDeviceId,
+                                         QMap<QString, QByteArray> &deviceKeysById,
+                                         QMap<QString, bool> &keyChangedById,
+                                         QMap<QString, QPair<QString, QByteArray>> &olmSessionsById,
+                                         QList<QPair<QString, QString>> &previouslySharedDevices) const;
+    bool persistOutboundRoomKeyDeviceUpdates(const QString &sessionId, quint32 minimumIndex,
+        const QMap<QString, QPair<QString, QByteArray>> &olmSessionsById);
     bool bindOlmSessionDevice(const QString &userId, const QString &oldDeviceKey,
                               const QString &deviceId, const QString &sessionId,
                               const QByteArray &pickle);
@@ -311,7 +429,11 @@ private:
     
     // Internal helpers
     bool createConnection();
-    bool insertEvent(const MatrixTimelineEvent &event);
+    // Batched callers pass a prepared statement bundle; single-event callers
+    // leave it null. Duplicates are detected via numRowsAffected() instead of
+    // a COUNT(*) pre-query.
+    bool insertEvent(const MatrixTimelineEvent &event,
+                     MatrixTimelineWriteStatements *statements = nullptr);
     bool updateSyncTokenOnEvent(const QString &roomId, const QString &eventId, qint64 ts);
     
     QSqlDatabase FDatabase;
@@ -319,7 +441,9 @@ private:
     QString FUserId;
     QString FProfileDirectory;
     bool FisOpen;
+    bool FSchemaInitialized = false;
     bool FSyncMetadataTransactionActive = false;
+    bool FDeviceKeyBatchTransactionActive = false;
 };
 
 #endif // MATRIXDATABASE_H

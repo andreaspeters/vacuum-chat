@@ -31,6 +31,9 @@
 #include <QEventLoop>
 #include <QPointer>
 #include <QThread>
+#include <chrono>
+#include <atomic>
+#include <cstdio>
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -42,7 +45,15 @@
 #include <QImage>
 #include <QImageReader>
 #include <algorithm>
+#include <cstdio>
 #include <limits>
+
+#define runDatabase(...) runDatabaseAt(__LINE__, __VA_ARGS__)
+#define runDatabaseNamedCall(name, ...) runDatabaseNamed(name, __VA_ARGS__)
+
+namespace {
+thread_local int matrixDatabaseDispatchDepth = 0;
+}
 
 #if HAVE_OPENSSL
 #include <openssl/evp.h>
@@ -276,16 +287,148 @@ void MatrixNetwork::setDatabaseWorker(QObject *worker)
 	FDatabaseWorker = worker;
 }
 
-void MatrixNetwork::runDatabase(const std::function<void(MatrixDatabase &)> &operation)
+void MatrixNetwork::runDatabaseAt(int sourceLine,
+	const std::function<void(MatrixDatabase &)> &operation)
 {
 	if (!FDatabaseWorker || !operation)
 		return;
 	MatrixDatabaseWorker *worker = qobject_cast<MatrixDatabaseWorker *>(FDatabaseWorker);
 	if (!worker)
 		return;
-	QMetaObject::invokeMethod(worker,
-		[worker, operation]() { worker->execute(operation); },
-		Qt::BlockingQueuedConnection);
+	if (matrixDatabaseDispatchDepth > 0) {
+		worker->execute(operation);
+		++FDatabaseDispatchWorkerCount;
+		return;
+	}
+	++FDatabaseDispatchHandOffCount;
+	if (FDatabaseDispatchTimer.isValid())
+		FCurrentSyncDatabaseDispatchCount.fetch_add(1, std::memory_order_relaxed);
+	QElapsedTimer dispatchTimer;
+	if (FDatabaseDispatchTimer.isValid())
+		dispatchTimer.start();
+	QMetaObject::invokeMethod(worker, [this, worker, operation, sourceLine]() {
+		const auto workerStart = std::chrono::steady_clock::now();
+		++matrixDatabaseDispatchDepth;
+		worker->execute(operation);
+		--matrixDatabaseDispatchDepth;
+		const qint64 workerElapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now() - workerStart).count();
+		if (FDatabaseDispatchTimer.isValid())
+			FDatabaseDispatchWorkerNanoseconds[sourceLine] += workerElapsed;
+	}, Qt::BlockingQueuedConnection);
+	if (FDatabaseDispatchTimer.isValid()) {
+		const qint64 elapsed = dispatchTimer.nsecsElapsed();
+		++FDatabaseDispatchCounts[sourceLine];
+		FDatabaseDispatchTotalNanoseconds[sourceLine] += elapsed;
+		FDatabaseDispatchMaxNanoseconds[sourceLine] =
+			qMax(FDatabaseDispatchMaxNanoseconds.value(sourceLine), elapsed);
+		FDatabaseDispatchWallTotalNanoseconds += static_cast<quint64>(elapsed);
+		FDatabaseDispatchWallMaxNanoseconds = qMax(FDatabaseDispatchWallMaxNanoseconds, elapsed);
+	}
+}
+
+void MatrixNetwork::runDatabaseNamed(const char *operationName,
+	const std::function<void(MatrixDatabase &)> &operation)
+{
+	if (!FDatabaseWorker || !operation)
+		return;
+	MatrixDatabaseWorker *worker = qobject_cast<MatrixDatabaseWorker *>(FDatabaseWorker);
+	if (!worker)
+		return;
+	if (matrixDatabaseDispatchDepth > 0) {
+		worker->execute(operation);
+		++FDatabaseDispatchWorkerCount;
+		return;
+	}
+	++FDatabaseDispatchHandOffCount;
+	if (FDatabaseDispatchTimer.isValid())
+		FCurrentSyncDatabaseDispatchCount.fetch_add(1, std::memory_order_relaxed);
+	QElapsedTimer dispatchTimer;
+	if (FDatabaseDispatchTimer.isValid())
+		dispatchTimer.start();
+	QMetaObject::invokeMethod(worker, [this, worker, operation, operationName]() {
+		const auto workerStart = std::chrono::steady_clock::now();
+		++matrixDatabaseDispatchDepth;
+		worker->execute(operation);
+		--matrixDatabaseDispatchDepth;
+		const qint64 workerElapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now() - workerStart).count();
+		if (FDatabaseDispatchTimer.isValid())
+			FDatabaseNamedDispatchWorkerNanoseconds[QString::fromLatin1(operationName)] += workerElapsed;
+	}, Qt::BlockingQueuedConnection);
+	if (FDatabaseDispatchTimer.isValid()) {
+		const qint64 elapsed = dispatchTimer.nsecsElapsed();
+		const QString name = QString::fromLatin1(operationName);
+		++FDatabaseNamedDispatchCounts[name];
+		FDatabaseNamedDispatchTotalNanoseconds[name] += elapsed;
+		FDatabaseNamedDispatchMaxNanoseconds[name] =
+			qMax(FDatabaseNamedDispatchMaxNanoseconds.value(name), elapsed);
+		FDatabaseDispatchWallTotalNanoseconds += static_cast<quint64>(elapsed);
+		FDatabaseDispatchWallMaxNanoseconds = qMax(FDatabaseDispatchWallMaxNanoseconds, elapsed);
+	}
+}
+
+
+
+void MatrixNetwork::resetDatabaseDispatchStats()
+{
+	FDatabaseDispatchCounts.clear();
+	FDatabaseDispatchTotalNanoseconds.clear();
+	FDatabaseDispatchMaxNanoseconds.clear();
+	FDatabaseNamedDispatchCounts.clear();
+	FDatabaseNamedDispatchTotalNanoseconds.clear();
+	FDatabaseNamedDispatchMaxNanoseconds.clear();
+	FDatabaseDispatchWorkerNanoseconds.clear();
+	FDatabaseNamedDispatchWorkerNanoseconds.clear();
+	FDatabaseDispatchHandOffCount = 0;
+	FDatabaseDispatchWorkerCount = 0;
+	FDatabaseDispatchWallTotalNanoseconds = 0;
+	FDatabaseDispatchWallMaxNanoseconds = 0;
+	FDatabaseDispatchTimer.start();
+	FCurrentSyncDatabaseDispatchCount.store(0, std::memory_order_relaxed);
+}
+
+void MatrixNetwork::resetNamedDatabaseDispatchStats()
+{
+	FDatabaseNamedDispatchCounts.clear();
+	FDatabaseNamedDispatchTotalNanoseconds.clear();
+	FDatabaseNamedDispatchMaxNanoseconds.clear();
+	FDatabaseNamedDispatchWorkerNanoseconds.clear();
+}
+
+int MatrixNetwork::namedDatabaseDispatchCount(const QString &operationName) const
+{
+	return static_cast<int>(FDatabaseNamedDispatchCounts.value(operationName));
+}
+
+void MatrixNetwork::reportDatabaseDispatchStats()
+{
+	FLastSyncDatabaseDispatchCount = FCurrentSyncDatabaseDispatchCount.load(
+		std::memory_order_relaxed);
+
+	if (QCoreApplication::arguments().contains(QStringLiteral("--debug"))) {
+		std::fprintf(stderr,
+			"[Matrix-DB-roundtrip] hands:%llu nested_worker_ops:%llu total_ms:%.3f max_ms:%.3f\n",
+			static_cast<unsigned long long>(FDatabaseDispatchHandOffCount),
+			static_cast<unsigned long long>(FDatabaseDispatchWorkerCount),
+			FDatabaseDispatchWallTotalNanoseconds / 1000000.0,
+			FDatabaseDispatchWallMaxNanoseconds / 1000000.0);
+		for (auto it = FDatabaseDispatchCounts.cbegin(); it != FDatabaseDispatchCounts.cend(); ++it)
+			std::fprintf(stderr, "[Matrix-DB-dispatch] %s:%d calls:%llu total_ms:%.3f worker_ms:%.3f max_ms:%.3f\n",
+				__FILE__, it.key(), static_cast<unsigned long long>(it.value()),
+				FDatabaseDispatchTotalNanoseconds.value(it.key()) / 1000000.0,
+				FDatabaseDispatchWorkerNanoseconds.value(it.key()) / 1000000.0,
+				FDatabaseDispatchMaxNanoseconds.value(it.key()) / 1000000.0);
+		for (auto it = FDatabaseNamedDispatchCounts.cbegin();
+			it != FDatabaseNamedDispatchCounts.cend(); ++it)
+			std::fprintf(stderr,
+				"[Matrix-DB-dispatch] direct:%s calls:%llu total_ms:%.3f worker_ms:%.3f max_ms:%.3f\n",
+				it.key().toUtf8().constData(), static_cast<unsigned long long>(it.value()),
+				FDatabaseNamedDispatchTotalNanoseconds.value(it.key()) / 1000000.0,
+				FDatabaseNamedDispatchWorkerNanoseconds.value(it.key()) / 1000000.0,
+				FDatabaseNamedDispatchMaxNanoseconds.value(it.key()) / 1000000.0);
+	}
+	FDatabaseDispatchTimer.invalidate();
 }
 
 QString MatrixNetwork::databaseProfileDirectory() const
@@ -935,12 +1078,11 @@ void MatrixNetwork::loginWithAccessTokenForSession(const QString &userId, const 
 	FInitialSyncComplete = false;
 	FKeysUploadInFlight = false;
 	bool databaseOpened = false;
-	if (FDatabaseWorker) {
-		QMetaObject::invokeMethod(FDatabaseWorker, "openForAccount", Qt::BlockingQueuedConnection,
-			Q_RETURN_ARG(bool, databaseOpened),
-			Q_ARG(QString, FDatabaseProfileDirectory), Q_ARG(QString, FNormalizedServerUrl),
-			Q_ARG(QString, FUserId));
-	}
+	if (FDatabaseWorker)
+		runDatabaseNamedCall("login.open_database", [&](MatrixDatabase &database) {
+			database.setProfileDirectory(FDatabaseProfileDirectory);
+			databaseOpened = database.openForAccount(FNormalizedServerUrl, FUserId);
+		});
 	if (!databaseOpened) {
 		FAccesToken.clear();
 		const QString error = QStringLiteral("Matrix SQLite database could not be opened");
@@ -1056,7 +1198,9 @@ void MatrixNetwork::logout()
 	FSasStates.clear();
 	FSasTimeoutGenerations.clear();
 	if (FDatabaseWorker)
-		QMetaObject::invokeMethod(FDatabaseWorker, "close", Qt::BlockingQueuedConnection);
+		runDatabaseNamedCall("logout.close_database", [](MatrixDatabase &database) {
+			database.close();
+		});
 	setRequestType(RequestNone);
 	
 	emit connectionStateChanged(0);  // Disconnected state
@@ -2597,7 +2741,7 @@ void MatrixNetwork::sendRoomEvent(const QString &roomId, const QString &eventTyp
 		pending.metadata.insert(QStringLiteral("reaction_key"), relation.value(QStringLiteral("key")).toString());
 	}
 	mergeMessageEvent(pending);
-	saveMessageHistory(roomId);
+	scheduleHistoryBackupWrite(roomId, {pending});
 	MatrixTimelineEvent pendingStored;
 	pendingStored.roomId = pending.roomId;
 	pendingStored.eventId = pending.eventId;
@@ -3259,6 +3403,7 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 	} else if (type == "keys_query") {
 		const QString userId = reply->property("keysUserId").toString();
 		const QString deviceId = reply->property("keysDeviceId").toString();
+		QMap<QString, QByteArray> verifiedDeviceKeysJson;
 		if (reply->error() != QNetworkReply::NoError) {
 			qWarning() << "Matrix device key query failed:" << reply->errorString();
 		} else {
@@ -3266,28 +3411,37 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 			QStringList validDeviceIds;
 			const QJsonObject response = QJsonDocument::fromJson(reply->readAll()).object();
 			FVerificationKeyQueryResponses.insert(userId + QLatin1Char('\n') + deviceId, response);
+
+			QByteArray storedMasterForValidation;
+			QMap<QString, QByteArray> storedDevicesForValidation;
+			QMap<QString, QByteArray> storedCrossSigningForValidation;
+			runDatabase([&](MatrixDatabase &database) {
+				database.loadCrossSigningKey(userId, QStringLiteral("master"), storedMasterForValidation);
+				for (const QString &type : {QStringLiteral("self_signing"), QStringLiteral("user_signing")}) {
+					QByteArray value;
+					if (database.loadCrossSigningKey(userId, type, value))
+						storedCrossSigningForValidation.insert(type, value);
+				}
+				storedDevicesForValidation = database.loadDeviceKeysForUser(userId);
+			});
+			if (!storedMasterForValidation.isEmpty())
+				storedCrossSigningForValidation.insert(QStringLiteral("master"), storedMasterForValidation);
+			FSyncStoredDeviceKeys.insert(userId, storedDevicesForValidation);
+			FSyncStoredCrossSigningKeys.insert(userId, storedCrossSigningForValidation);
 			QJsonObject masterKey = response.value(QStringLiteral("master_keys")).toObject()
 				.value(userId).toObject();
-			if (masterKey.isEmpty()) {
-				QByteArray storedMaster;
-				bool loadedMaster = false;
-				runDatabase([&](MatrixDatabase &database) {
-					loadedMaster = database.loadCrossSigningKey(userId, QStringLiteral("master"), storedMaster);
-				});
-				if (loadedMaster)
-					masterKey = QJsonDocument::fromJson(storedMaster).object();
-			}
+			if (masterKey.isEmpty())
+				masterKey = QJsonDocument::fromJson(storedMasterForValidation).object();
 			bool masterKeyValid = false;
 			QString masterKeyValue;
-			QJsonObject storedMasterKey;
-			bool storedMasterLoaded = false;
-			runDatabase([&](MatrixDatabase &database) {
-				QByteArray storedMasterJson;
-				storedMasterLoaded = database.loadCrossSigningKey(userId, QStringLiteral("master"),
-					storedMasterJson);
-				if (storedMasterLoaded)
-					storedMasterKey = QJsonDocument::fromJson(storedMasterJson).object();
-			});
+			QJsonObject storedMasterKey = QJsonDocument::fromJson(
+				FSyncStoredCrossSigningKeys.value(userId)
+					.value(QStringLiteral("master"))).object();
+			const QByteArray pendingMasterJson = FPendingCrossSigningSaves.value(userId)
+				.value(QStringLiteral("master"));
+			if (!pendingMasterJson.isEmpty())
+				storedMasterKey = QJsonDocument::fromJson(pendingMasterJson).object();
+			const bool storedMasterLoaded = !storedMasterKey.isEmpty();
 			if (!masterKey.isEmpty()) {
 				const QJsonObject masterKeys = masterKey.value(QStringLiteral("keys")).toObject();
 				const QString masterKeyId = masterKeys.size() == 1 ? masterKeys.constBegin().key() : QString();
@@ -3296,15 +3450,13 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 				const QJsonObject deviceKeys = response.value(QStringLiteral("device_keys"))
 					.toObject().value(userId).toObject();
 				QJsonObject deviceKeysById = deviceKeys;
-				runDatabase([&](MatrixDatabase &database) {
-					const QMap<QString, QByteArray> storedDeviceKeys = database.loadDeviceKeysForUser(userId);
-					for (auto storedIt = storedDeviceKeys.constBegin();
-						storedIt != storedDeviceKeys.constEnd(); ++storedIt) {
-						const QJsonObject storedDevice = QJsonDocument::fromJson(storedIt.value()).object();
-						if (!storedDevice.isEmpty())
-							deviceKeysById.insert(storedIt.key(), storedDevice);
-					}
-				});
+			const QMap<QString, QByteArray> storedDeviceKeys = FSyncStoredDeviceKeys.value(userId);
+			for (auto storedIt = storedDeviceKeys.constBegin();
+				storedIt != storedDeviceKeys.constEnd(); ++storedIt) {
+				const QJsonObject storedDevice = QJsonDocument::fromJson(storedIt.value()).object();
+				if (!storedDevice.isEmpty() && !deviceKeysById.contains(storedIt.key()))
+					deviceKeysById.insert(storedIt.key(), storedDevice);
+			}
 				const QJsonObject masterSignatures = masterKey.value(QStringLiteral("signatures"))
 					.toObject().value(userId).toObject();
 				bool masterSignatureValid = false;
@@ -3355,9 +3507,8 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 					qWarning() << "[Matrix-E2EE] master cross-signing key is currently unverified;"
 						<< "no current device signature is available";
 					const QByteArray observedMasterJson = QJsonDocument(masterKey).toJson(QJsonDocument::Compact);
-					runDatabase([&](MatrixDatabase &database) {
-						database.saveCrossSigningKey(userId, QStringLiteral("master_observed"), observedMasterJson);
-					});
+					FPendingCrossSigningSaves[userId].insert(
+						QStringLiteral("master_observed"), observedMasterJson);
 					qWarning() << "[Matrix-E2EE] master key validation details:"
 						<< "keyCount:" << masterKeys.size()
 						<< "signatureIds:" << masterSignatureIds
@@ -3368,28 +3519,21 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 							QJsonDocument(masterKey).toJson(QJsonDocument::Compact),
 							QCryptographicHash::Sha256).toHex();
 					if (!previouslyValidatedMaster)
-						runDatabase([&](MatrixDatabase &database) {
-							database.removeCrossSigningKey(userId, QStringLiteral("master"));
-						});
+						FPendingCrossSigningRemovals[userId].insert(QStringLiteral("master"));
 				}
 				else {
 					masterKeyValue = masterSigningKeyValue;
 					const QByteArray masterJson = QJsonDocument(masterKey).toJson(QJsonDocument::Compact);
-					runDatabase([&](MatrixDatabase &database) {
-						database.saveCrossSigningKey(userId, QStringLiteral("master"), masterJson);
-					});
+					FPendingCrossSigningSaves[userId].insert(QStringLiteral("master"), masterJson);
 				}
 			}
 			if (masterKeyValid) {
 				QJsonObject selfSigningKey = response.value(QStringLiteral("self_signing_keys"))
 					.toObject().value(userId).toObject();
 				if (selfSigningKey.isEmpty()) {
-					QByteArray storedSelfSigning;
-					bool loadedSelfSigning = false;
-					runDatabase([&](MatrixDatabase &database) {
-						loadedSelfSigning = database.loadCrossSigningKey(userId,
-							QStringLiteral("self_signing"), storedSelfSigning);
-					});
+					const QByteArray storedSelfSigning = FSyncStoredCrossSigningKeys
+						.value(userId).value(QStringLiteral("self_signing"));
+					const bool loadedSelfSigning = !storedSelfSigning.isEmpty();
 					if (loadedSelfSigning)
 						selfSigningKey = QJsonDocument::fromJson(storedSelfSigning).object();
 				}
@@ -3399,9 +3543,7 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 					qWarning() << "Rejected invalid Matrix self-signing key:" << userId;
 				else if (!selfSigningKey.isEmpty()) {
 					const QByteArray selfSigningJson = QJsonDocument(selfSigningKey).toJson(QJsonDocument::Compact);
-					runDatabase([&](MatrixDatabase &database) {
-						database.saveCrossSigningKey(userId, QStringLiteral("self_signing"), selfSigningJson);
-					});
+					FPendingCrossSigningSaves[userId].insert(QStringLiteral("self_signing"), selfSigningJson);
 					const QJsonObject selfKeys = selfSigningKey.value(QStringLiteral("keys")).toObject();
 					const QString selfKeyId = selfKeys.size() == 1 ? selfKeys.constBegin().key() : QString();
 					const QString selfKeyValue = selfKeys.size() == 1 ? selfKeys.constBegin().value().toString() : QString();
@@ -3418,22 +3560,16 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 								.value(QStringLiteral("keys")).toObject();
 							const QString identityKey = deviceKeys.value(
 								QStringLiteral("ed25519:%1").arg(deviceIt.key())).toString();
-							runDatabase([&](MatrixDatabase &database) {
-								database.saveDeviceTrust(userId, deviceIt.key(), identityKey,
-									QStringLiteral("verified"));
-							});
+							FPendingVerifiedDeviceSaves[userId].insert(deviceIt.key(), identityKey);
 						}
 					}
 				}
 				QJsonObject userSigningKey = response.value(QStringLiteral("user_signing_keys"))
 					.toObject().value(userId).toObject();
 				if (userSigningKey.isEmpty()) {
-					QByteArray storedUserSigning;
-					bool loadedUserSigning = false;
-					runDatabase([&](MatrixDatabase &database) {
-						loadedUserSigning = database.loadCrossSigningKey(userId,
-							QStringLiteral("user_signing"), storedUserSigning);
-					});
+					const QByteArray storedUserSigning = FSyncStoredCrossSigningKeys
+						.value(userId).value(QStringLiteral("user_signing"));
+					const bool loadedUserSigning = !storedUserSigning.isEmpty();
 					if (loadedUserSigning)
 						userSigningKey = QJsonDocument::fromJson(storedUserSigning).object();
 				}
@@ -3443,13 +3579,36 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 					qWarning() << "Rejected invalid Matrix user-signing key:" << userId;
 				else if (!userSigningKey.isEmpty()) {
 					const QByteArray userSigningJson = QJsonDocument(userSigningKey).toJson(QJsonDocument::Compact);
-					runDatabase([&](MatrixDatabase &database) {
-						database.saveCrossSigningKey(userId, QStringLiteral("user_signing"), userSigningJson);
-					});
+					FPendingCrossSigningSaves[userId].insert(QStringLiteral("user_signing"), userSigningJson);
 				}
 			}
 			const QJsonObject userDevices = response.value(QStringLiteral("device_keys")).toObject()
 				.value(userId).toObject();
+			QMap<QString, QJsonObject> verifiedDeviceKeys;
+			const auto addVerifiedDevice = [this, &userId, &invalidSignatureCount,
+				&validDeviceIds, &verifiedDeviceKeys, &verifiedDeviceKeysJson](
+				const QString &returnedDeviceId, const QJsonObject &keys) {
+				if (keys.isEmpty() || !FOlmCrypto.verifyDeviceKeys(userId, returnedDeviceId, keys)) {
+					if (!keys.isEmpty())
+						++invalidSignatureCount;
+					return;
+				}
+				validDeviceIds.append(returnedDeviceId);
+				verifiedDeviceKeys.insert(returnedDeviceId, keys);
+				verifiedDeviceKeysJson.insert(returnedDeviceId,
+					QJsonDocument(keys).toJson(QJsonDocument::Compact));
+			};
+			if (!deviceId.isEmpty()) {
+				addVerifiedDevice(deviceId, userDevices.value(deviceId).toObject());
+			} else {
+				for (auto deviceIt = userDevices.constBegin();
+					deviceIt != userDevices.constEnd(); ++deviceIt)
+					addVerifiedDevice(deviceIt.key(), deviceIt.value().toObject());
+			}
+		for (auto it = verifiedDeviceKeysJson.constBegin();
+			it != verifiedDeviceKeysJson.constEnd(); ++it)
+			FPendingDeviceKeySaves[userId].insert(it.key(), it.value());
+
 			if (deviceId.isEmpty() && userId == FUserId) {
 				const QJsonObject localDevice = userDevices.value(FDeviceId).toObject();
 				const QString queriedIdentity = localDevice.value(QStringLiteral("keys")).toObject()
@@ -3460,21 +3619,16 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 					.toObject().value(FUserId).toObject().value(QStringLiteral("keys")).toObject();
 				const QString currentMasterValue = currentMaster.size() == 1
 					? currentMaster.constBegin().value().toString() : QString();
-				QByteArray storedMasterJson;
-				bool storedMasterLoaded = false;
-				runDatabase([&](MatrixDatabase &database) {
-					storedMasterLoaded = database.loadCrossSigningKey(FUserId, QStringLiteral("master"),
-						storedMasterJson);
-				});
+				const QByteArray storedMasterJson = FSyncStoredCrossSigningKeys.value(FUserId)
+					.value(QStringLiteral("master"));
+				const bool storedMasterLoaded = !storedMasterJson.isEmpty();
 				const QJsonObject storedMaster = QJsonDocument::fromJson(storedMasterJson).object()
 					.value(QStringLiteral("keys")).toObject();
 				const QString storedMasterValue = storedMaster.size() == 1
 					? storedMaster.constBegin().value().toString() : QString();
 				const bool deviceKeyMatchesServer = !localIdentity.isEmpty() && localIdentity == queriedIdentity;
 				if (!deviceKeyMatchesServer) {
-					runDatabase([&](MatrixDatabase &database) {
-						database.clearOlmSessionsForUser(FUserId);
-					});
+					FPendingOlmSessionClears.insert(FUserId);
 					FOlmCrypto.clearOlmSessions();
 					qWarning() << "[Matrix-E2EE] cleared stale Olm sessions after local device-key change";
 				}
@@ -3491,65 +3645,79 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 					<< "queriedMasterKeyHash:" << QCryptographicHash::hash(currentMasterValue.toUtf8(),
 						QCryptographicHash::Sha256).toHex();
 			}
-			if (!deviceId.isEmpty()) {
-				const QJsonObject keys = userDevices.value(deviceId).toObject();
-				if (!keys.isEmpty() && FOlmCrypto.verifyDeviceKeys(userId, deviceId, keys)) {
-					validDeviceIds.append(deviceId);
-					const QByteArray keysJson = QJsonDocument(keys).toJson(QJsonDocument::Compact);
-					runDatabase([&](MatrixDatabase &database) {
-						database.saveDeviceKeys(userId, deviceId, keysJson);
-					});
-					emit deviceKeysReceived(userId, deviceId, keys);
-					bool keyChanged = false;
-					runDatabase([&](MatrixDatabase &database) {
-						keyChanged = database.deviceKeyChanged(userId, deviceId);
-					});
-					if (!keyChanged)
-						claimOneTimeKey(userId, deviceId);
-					else {
-						emit deviceTrustChanged(userId, deviceId);
-						qWarning() << "Matrix device key changed; withholding One-Time-Key claim:" << userId << deviceId;
-					}
-				} else if (!keys.isEmpty())
-					++invalidSignatureCount;
-			} else {
-				for (auto deviceIt = userDevices.constBegin(); deviceIt != userDevices.constEnd(); ++deviceIt) {
-					const QJsonObject keys = deviceIt.value().toObject();
-					if (keys.isEmpty() || !FOlmCrypto.verifyDeviceKeys(userId, deviceIt.key(), keys)) {
-						if (!keys.isEmpty())
-							++invalidSignatureCount;
-						continue;
-					}
-					const QString returnedDeviceId = deviceIt.key();
-					validDeviceIds.append(returnedDeviceId);
-					const QByteArray keysJson = QJsonDocument(keys).toJson(QJsonDocument::Compact);
-					runDatabase([&](MatrixDatabase &database) {
-						database.saveDeviceKeys(userId, returnedDeviceId, keysJson);
-					});
-					emit deviceKeysReceived(userId, returnedDeviceId, keys);
-					bool keyChanged = false;
-					runDatabase([&](MatrixDatabase &database) {
-						keyChanged = database.deviceKeyChanged(userId, returnedDeviceId);
-					});
-					if (!keyChanged)
-						claimOneTimeKey(userId, returnedDeviceId);
-					else {
-						emit deviceTrustChanged(userId, returnedDeviceId);
-						qWarning() << "Matrix device key changed; withholding One-Time-Key claim:"
-							<< userId << returnedDeviceId;
-					}
-				}
-			if (deviceId.isEmpty() && invalidSignatureCount == 0) {
-				bool reconciled = false;
+			QMap<QString, bool> changedDevices;
+			const bool hasPendingWrites =
+				!FPendingCrossSigningSaves.value(userId).isEmpty() ||
+				!FPendingVerifiedDeviceSaves.value(userId).isEmpty() ||
+				!FPendingCrossSigningRemovals.value(userId).isEmpty() ||
+				!FPendingDeviceKeyReconciliations.value(userId).isEmpty() ||
+				FPendingOlmSessionClears.contains(userId) ||
+				!FPendingDeviceKeySaves.value(userId).isEmpty() ||
+				(deviceId.isEmpty() && invalidSignatureCount == 0);
+			bool verifiedDeviceKeysPersisted = true;
+			if (hasPendingWrites || !verifiedDeviceKeysJson.isEmpty()) {
+				QMap<QString, QMap<QString, bool>> savedChanges;
+				QMap<QString, QMap<QString, QByteArray>> keysByUser;
+				if (!FPendingDeviceKeySaves.value(userId).isEmpty())
+					keysByUser.insert(userId, FPendingDeviceKeySaves.value(userId));
+				QMap<QString, QMap<QString, QByteArray>> crossSigningByUser;
+				if (!FPendingCrossSigningSaves.value(userId).isEmpty())
+					crossSigningByUser.insert(userId, FPendingCrossSigningSaves.value(userId));
+				QMap<QString, QMap<QString, QString>> verifiedByUser;
+				if (!FPendingVerifiedDeviceSaves.value(userId).isEmpty())
+					verifiedByUser.insert(userId, FPendingVerifiedDeviceSaves.value(userId));
+				QMap<QString, QSet<QString>> removeCrossSigningByUser;
+				if (!FPendingCrossSigningRemovals.value(userId).isEmpty())
+					removeCrossSigningByUser.insert(userId, FPendingCrossSigningRemovals.value(userId));
+				QMap<QString, QSet<QString>> removeDeviceByUser;
+				QMap<QString, QStringList> reconcileByUser;
+				if (FPendingDeviceKeyReconciliations.contains(userId))
+					reconcileByUser.insert(userId, FPendingDeviceKeyReconciliations.value(userId));
+				if (deviceId.isEmpty() && invalidSignatureCount == 0)
+					reconcileByUser.insert(userId, validDeviceIds);
+				QSet<QString> clearOlmSessionUsers;
+				if (FPendingOlmSessionClears.contains(userId))
+					clearOlmSessionUsers.insert(userId);
+				verifiedDeviceKeysPersisted = true;
 				runDatabase([&](MatrixDatabase &database) {
-					reconciled = database.removeDeviceKeysExcept(userId, validDeviceIds);
+					verifiedDeviceKeysPersisted = database.saveDeviceKeysBatch(
+						keysByUser, savedChanges, crossSigningByUser, verifiedByUser,
+						removeCrossSigningByUser, removeDeviceByUser, reconcileByUser,
+						clearOlmSessionUsers);
 				});
-				if (!reconciled)
-					qWarning() << "Failed to reconcile Matrix device keys:" << userId;
-				else
-					qWarning() << "[Matrix-E2EE] device keys reconciled:" << userId
-						<< "current:" << validDeviceIds.size();
+				changedDevices = savedChanges.value(userId);
+				if (verifiedDeviceKeysPersisted) {
+					FPendingDeviceKeySaves.remove(userId);
+					FPendingCrossSigningSaves.remove(userId);
+					FPendingVerifiedDeviceSaves.remove(userId);
+					FPendingCrossSigningRemovals.remove(userId);
+					FPendingDeviceKeyReconciliations.remove(userId);
+					FPendingOlmSessionClears.remove(userId);
+				}
 			}
+			if (verifiedDeviceKeysPersisted) {
+				for (auto deviceIt = verifiedDeviceKeys.constBegin();
+				deviceIt != verifiedDeviceKeys.constEnd(); ++deviceIt) {
+				const QString &verifiedDeviceId = deviceIt.key();
+				emit deviceKeysReceived(userId, verifiedDeviceId, deviceIt.value());
+				if (!changedDevices.value(verifiedDeviceId))
+					claimOneTimeKey(userId, verifiedDeviceId);
+				else {
+					emit deviceTrustChanged(userId, verifiedDeviceId);
+					qWarning() << "Matrix device key changed; withholding One-Time-Key claim:"
+						<< userId << verifiedDeviceId;
+				}
+			}
+		} else if (!verifiedDeviceKeysJson.isEmpty()) {
+			qWarning() << "Failed to persist verified Matrix device keys for user" << userId;
+		}
+		if (deviceId.isEmpty() && invalidSignatureCount == 0) {
+			if (verifiedDeviceKeysPersisted)
+				qWarning() << "[Matrix-E2EE] device keys reconciled:" << userId
+					<< "current:" << validDeviceIds.size();
+			else
+				FPendingDeviceKeyReconciliations.insert(userId, validDeviceIds);
+		}
 			if (invalidSignatureCount > 0)
 				qWarning() << "Rejected invalid Matrix device-key signatures:"
 					<< userId << "count:" << invalidSignatureCount;
@@ -3564,9 +3732,8 @@ void MatrixNetwork::onReplyFinished(QNetworkReply *reply)
 				FReadyVerificationMacs.insert(pendingIt.key());
 		}
 		FDeviceKeyQueries.remove(userId);
-		retryPendingOlmRoomKeyEvents(userId);
+		retryPendingOlmRoomKeyEvents(userId, &verifiedDeviceKeysJson);
 		emitRosterSnapshot();
-	}
 	} else if (type == "keys_claim") {
 		const QString userId = reply->property("keysUserId").toString();
 		const QString deviceId = reply->property("keysDeviceId").toString();
@@ -3846,12 +4013,11 @@ void MatrixNetwork::onLoginFinished(QNetworkReply *reply)
 	FInitialSyncComplete = false;
 	FKeysUploadInFlight = false;
 	bool databaseOpened = false;
-	if (FDatabaseWorker) {
-		QMetaObject::invokeMethod(FDatabaseWorker, "openForAccount", Qt::BlockingQueuedConnection,
-			Q_RETURN_ARG(bool, databaseOpened),
-			Q_ARG(QString, FDatabaseProfileDirectory), Q_ARG(QString, FNormalizedServerUrl),
-			Q_ARG(QString, FUserId));
-	}
+	if (FDatabaseWorker)
+		runDatabaseNamedCall("login.open_database", [&](MatrixDatabase &database) {
+			database.setProfileDirectory(FDatabaseProfileDirectory);
+			databaseOpened = database.openForAccount(FNormalizedServerUrl, FUserId);
+		});
 	if (!databaseOpened) {
 		const QString error = QStringLiteral("Matrix SQLite database could not be opened");
 		qCritical() << error;
@@ -4123,6 +4289,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	}
 	
 	QJsonObject obj = doc.object();
+	resetDatabaseDispatchStats();
 	if (!FE2EESyncDiagnosticEmitted) {
 		qWarning() << "[Matrix-E2EE] sync handler active; to_device section:"
 			<< obj.contains(QStringLiteral("to_device"));
@@ -4140,6 +4307,10 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			return versions;
 		};
 	QMap<QString, QJsonObject> roomPowerLevelsUpdates;
+	QList<MatrixRoomSyncMetadata> invitedRoomMetadataBatch;
+	QList<MatrixRoomSyncMetadata> departedRoomMetadataBatch;
+	MatrixSyncStateBatch syncStateBatch;
+	QMap<QString, QJsonObject> syncResponses;
 	const QJsonObject rooms = obj.value("rooms").toObject();
 	const QJsonObject joined = rooms.value("join").toObject();
 
@@ -4151,6 +4322,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 		room.membership = QStringLiteral("invite");
 		room.isJoined = false;
 		room.isAvailable = true;
+		QString inviteRoomType;
 		QString inviterId;
 		bool hasLocalMembershipInvite = false;
 		const QJsonArray inviteEvents = inviteIt.value().toObject()
@@ -4172,16 +4344,19 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 				room.subject = content.value(QStringLiteral("topic")).toString();
 			else if (stateType == QStringLiteral("m.room.avatar"))
 				room.avatarUrl = content.value(QStringLiteral("url")).toString();
+			else if (stateType == QStringLiteral("m.room.create"))
+				inviteRoomType = content.value(QStringLiteral("type")).toString();
 		}
-		bool inviteSaved = false;
-		runDatabase([&](MatrixDatabase &database) {
-			inviteSaved = database.saveRoomState(roomId, room.name, room.subject,
-				room.avatarUrl, QStringLiteral("invite"), room.isDirect, room.isEncrypted,
-				room.encryptionStateKnown,
-				QString(), QString());
-		});
-		if (!inviteSaved)
-			qWarning() << "Failed to persist Matrix invite room" << roomId;
+		MatrixRoomSyncMetadata &inviteMetadata = invitedRoomMetadataBatch.emplaceBack();
+		inviteMetadata.roomId = roomId;
+		inviteMetadata.name = room.name;
+		inviteMetadata.topic = room.subject;
+		inviteMetadata.avatarUrl = room.avatarUrl;
+		inviteMetadata.membership = QStringLiteral("invite");
+		inviteMetadata.roomType = inviteRoomType;
+		inviteMetadata.isDirect = room.isDirect;
+		inviteMetadata.isEncrypted = room.isEncrypted;
+		inviteMetadata.encryptionStateKnown = room.encryptionStateKnown;
 		if (hasLocalMembershipInvite && !FPromptedInviteRoomIds.contains(roomId)) {
 			FPromptedInviteRoomIds.insert(roomId);
 			emit roomInviteReceived(roomId, inviterId, room.name);
@@ -4215,35 +4390,31 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 		const QString leftUser = leftValue.toString();
 		if (!leftUser.isEmpty()) {
 			FDeviceKeyQueries.remove(leftUser);
-			bool keysRemoved = false;
-			runDatabase([&](MatrixDatabase &database) {
-				keysRemoved = database.removeDeviceKeysForUser(leftUser);
-			});
-			if (!keysRemoved)
-				qWarning() << "Failed to remove Matrix device keys for departed user" << leftUser;
+			syncStateBatch.departedDeviceUsers.append(leftUser);
 		}
 	}
+	syncStateBatch.departedDeviceUsers.removeDuplicates();
 	const QJsonObject left = rooms.value("leave").toObject();
 	for (auto leftIt = left.constBegin(); leftIt != left.constEnd(); ++leftIt) {
 		const QString roomId = leftIt.key();
 		FPromptedInviteRoomIds.remove(roomId);
 		const ProtocolRoom room = FRooms.value(roomId);
-		bool roomSaved = false;
-		runDatabase([&](MatrixDatabase &database) {
-			roomSaved = database.saveRoomState(roomId, room.name, room.subject,
-				room.avatarUrl, QStringLiteral("leave"), room.isDirect, room.isEncrypted,
-				room.encryptionStateKnown,
-				QString(), FRoomPrevBatch.value(roomId));
-		});
-		if (!roomSaved)
-			qWarning() << "Failed to persist Matrix room leave" << roomId;
-		bool memberSaved = false;
-		runDatabase([&](MatrixDatabase &database) {
-			memberSaved = database.saveRoomMember(roomId, FUserId,
-				QStringLiteral("leave"), QString(), QString(), QString());
-		});
-		if (!memberSaved)
-			qWarning() << "Failed to persist Matrix leave membership" << roomId;
+		MatrixRoomSyncMetadata &roomUpdate = departedRoomMetadataBatch.emplaceBack();
+		roomUpdate.roomId = roomId;
+		roomUpdate.name = room.name;
+		roomUpdate.topic = room.subject;
+		roomUpdate.avatarUrl = room.avatarUrl;
+		roomUpdate.membership = QStringLiteral("leave");
+		roomUpdate.isDirect = room.isDirect;
+		roomUpdate.isEncrypted = room.isEncrypted;
+		roomUpdate.encryptionStateKnown = room.encryptionStateKnown;
+		roomUpdate.prevBatch = FRoomPrevBatch.value(roomId);
+		MatrixSyncMember membershipUpdate;
+		membershipUpdate.roomId = roomId;
+		membershipUpdate.userId = FUserId;
+		membershipUpdate.membership = QStringLiteral("leave");
+		membershipUpdate.recordHistory = false;
+		syncStateBatch.members.append(membershipUpdate);
 		FRooms.remove(leftIt.key());
 	}
 	if (!left.isEmpty())
@@ -4289,12 +4460,8 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 		for (auto userIt = directMap.constBegin(); userIt != directMap.constEnd(); ++userIt)
 			for (const QJsonValue &roomValue : userIt.value().toArray())
 				FDirectRoomIds.insert(roomValue.toString());
-		bool directRoomsSaved = false;
-		runDatabase([&](MatrixDatabase &database) {
-			directRoomsSaved = database.saveDirectRooms(FDirectRoomIds);
-		});
-		if (!directRoomsSaved)
-			qWarning() << "Failed to persist Matrix direct-room mapping";
+		syncStateBatch.updateDirectRooms = true;
+		syncStateBatch.directRoomIds = FDirectRoomIds;
 	}
 	const QJsonObject toDevice = obj.value(QStringLiteral("to_device")).toObject();
 	QJsonArray toDeviceEvents = toDevice.value(QStringLiteral("events")).toArray();
@@ -4310,7 +4477,107 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	}
 	if (!toDeviceEvents.isEmpty())
 		qWarning() << "[Matrix-E2EE] to-device events received:" << toDeviceEvents.size();
+	QSet<QString> encryptedToDeviceSenders;
+	QList<MatrixVerifiedDeviceTrustRequest> toDeviceSecretTrustRequests;
+	QList<qsizetype> toDeviceSecretTrustEventIndexes;
 	for (const QJsonValue &toDeviceValue : toDeviceEvents) {
+		const QJsonObject toDeviceEvent = toDeviceValue.toObject();
+		const QJsonObject content = toDeviceEvent.value(QStringLiteral("content")).toObject();
+		if (toDeviceEvent.value(QStringLiteral("type")).toString() ==
+				QStringLiteral("m.room.encrypted") &&
+			content.value(QStringLiteral("algorithm")).toString() ==
+				QStringLiteral("m.olm.v1.curve25519-aes-sha2")) {
+			const QString sender = toDeviceEvent.value(QStringLiteral("sender")).toString();
+			if (!sender.isEmpty())
+				encryptedToDeviceSenders.insert(sender);
+		}
+	}
+	for (qsizetype i = 0; i < toDeviceEvents.size(); ++i) {
+		const QJsonObject event = toDeviceEvents.at(i).toObject();
+		const QJsonObject content = event.value(QStringLiteral("content")).toObject();
+		if (event.value(QStringLiteral("type")).toString() != QStringLiteral("m.secret.request") ||
+			content.value(QStringLiteral("action")).toString() != QStringLiteral("request"))
+			continue;
+		const QString sender = event.value(QStringLiteral("sender")).toString();
+		const QString deviceId = content.value(QStringLiteral("requesting_device_id")).toString();
+		if (sender != FUserId || deviceId.isEmpty())
+			continue;
+		toDeviceSecretTrustRequests.append({sender, deviceId});
+		toDeviceSecretTrustEventIndexes.append(i);
+	}
+	QList<bool> toDeviceSecretTrustStates;
+	if (!toDeviceSecretTrustRequests.isEmpty())
+		runDatabaseNamed("sync.to_device_secret_trust", [&](MatrixDatabase &database) {
+			if (!database.deviceVerificationStates(toDeviceSecretTrustRequests,
+					toDeviceSecretTrustStates))
+				toDeviceSecretTrustStates.clear();
+		});
+	QMap<qsizetype, bool> toDeviceSecretTrustByEvent;
+	if (toDeviceSecretTrustStates.size() == toDeviceSecretTrustEventIndexes.size())
+		for (qsizetype i = 0; i < toDeviceSecretTrustEventIndexes.size(); ++i)
+			toDeviceSecretTrustByEvent.insert(toDeviceSecretTrustEventIndexes.at(i),
+				toDeviceSecretTrustStates.at(i));
+	QMap<QString, QMap<QString, QByteArray>> senderDevicesByUser;
+	const QStringList senderIds = encryptedToDeviceSenders.values();
+	QList<MatrixInboundMegolmSession> pendingToDeviceMegolmSessions;
+	struct OlmToDeviceDecryption {
+		QByteArray plaintext;
+		QString sessionId;
+		bool attempted = false;
+	};
+	QList<OlmToDeviceDecryption> olmDecryptions(toDeviceEvents.size());
+	QJsonParseError olmIdentityError;
+	const QJsonObject olmIdentity = QJsonDocument::fromJson(FOlmCrypto.identityKeysJson(),
+		&olmIdentityError).object();
+	const QString olmOwnCurveKey = olmIdentity.value(QStringLiteral("curve25519")).toString();
+	const auto isOlmEventCandidate = [&](const QJsonObject &event, const QJsonObject &content) {
+		return event.value(QStringLiteral("type")).toString() == QStringLiteral("m.room.encrypted") &&
+			content.value(QStringLiteral("algorithm")).toString() ==
+				QStringLiteral("m.olm.v1.curve25519-aes-sha2") &&
+			!content.value(QStringLiteral("sender_key")).toString().isEmpty() &&
+			content.value(QStringLiteral("sender_key")).toString() != olmOwnCurveKey;
+	};
+	if (!senderIds.isEmpty()) {
+		runDatabaseNamed("sync.to_device_decrypt", [&](MatrixDatabase &database) {
+			senderDevicesByUser = database.loadDeviceKeysForUsers(senderIds);
+			for (qsizetype i = 0; i < toDeviceEvents.size(); ++i) {
+				const QJsonObject event = toDeviceEvents.at(i).toObject();
+				const QJsonObject content = event.value(QStringLiteral("content")).toObject();
+				if (!isOlmEventCandidate(event, content))
+					continue;
+				const QString sender = event.value(QStringLiteral("sender")).toString();
+				const QString senderKey = content.value(QStringLiteral("sender_key")).toString();
+				const QJsonObject ciphertext = content.value(QStringLiteral("ciphertext")).toObject()
+					.value(olmOwnCurveKey).toObject();
+				const int messageType = ciphertext.value(QStringLiteral("type")).toInt(-1);
+				const QByteArray body = ciphertext.value(QStringLiteral("body")).toString().toUtf8();
+				if (sender.isEmpty() || messageType < 0 || body.isEmpty())
+					continue;
+				QString senderDeviceId;
+				const QMap<QString, QByteArray> devices = senderDevicesByUser.value(sender);
+				for (auto deviceIt = devices.constBegin(); deviceIt != devices.constEnd(); ++deviceIt) {
+					const QJsonObject keys = QJsonDocument::fromJson(deviceIt.value()).object()
+						.value(QStringLiteral("keys")).toObject();
+					const QString curveId = QStringLiteral("curve25519:%1").arg(deviceIt.key());
+					const QString legacyCurveId = QStringLiteral("curve25519:%1:%2")
+						.arg(sender, deviceIt.key());
+					if (keys.value(curveId).toString() == senderKey ||
+						keys.value(legacyCurveId).toString() == senderKey) {
+						senderDeviceId = deviceIt.key();
+						break;
+					}
+				}
+				if (senderDeviceId.isEmpty() && messageType != 0)
+					continue;
+				OlmToDeviceDecryption &result = olmDecryptions[i];
+				result.attempted = true;
+				result.plaintext = FOlmCrypto.decryptOlm(database, sender, senderKey,
+					messageType, body, result.sessionId, senderDeviceId);
+			}
+		});
+	}
+	for (qsizetype toDeviceIndex = 0; toDeviceIndex < toDeviceEvents.size(); ++toDeviceIndex) {
+		const QJsonValue toDeviceValue = toDeviceEvents.at(toDeviceIndex);
 		const QJsonObject toDeviceEvent = toDeviceValue.toObject();
 		QString toDeviceType = toDeviceEvent.value(QStringLiteral("type")).toString();
 		QJsonObject content = toDeviceEvent.value(QStringLiteral("content")).toObject();
@@ -4318,17 +4585,22 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 		QString toDeviceOlmSenderKey;
 		QString decryptedSenderEd25519;
 		QString decryptedSenderDeviceId;
+		QString olmSessionId;
+		QByteArray predecryptedPlaintext;
+		bool olmDecryptAttempted = false;
+		if (toDeviceIndex >= 0 && toDeviceIndex < olmDecryptions.size()) {
+			const OlmToDeviceDecryption &decryption = olmDecryptions.at(toDeviceIndex);
+			predecryptedPlaintext = decryption.plaintext;
+			olmSessionId = decryption.sessionId;
+			olmDecryptAttempted = decryption.attempted;
+		}
 		if (toDeviceType == QStringLiteral("m.secret.request")) {
 			const QString sender = toDeviceEvent.value(QStringLiteral("sender")).toString();
 			const QString action = content.value(QStringLiteral("action")).toString();
 			const QString deviceId = content.value(QStringLiteral("requesting_device_id")).toString();
 			const QString secretName = content.value(QStringLiteral("name")).toString();
 			const QString requestId = content.value(QStringLiteral("request_id")).toString();
-			bool verified = false;
-			if (sender == FUserId && !deviceId.isEmpty())
-				runDatabase([&](MatrixDatabase &database) {
-					verified = database.isDeviceVerified(sender, deviceId);
-				});
+			const bool verified = toDeviceSecretTrustByEvent.value(toDeviceIndex, false);
 			const QByteArray secret = FSsssSecrets.value(secretName);
 			if (action == QStringLiteral("request") && verified && !secret.isEmpty() &&
 				!requestId.isEmpty()) {
@@ -4369,10 +4641,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			QByteArray plaintext;
 			QString olmSessionId;
 			QString decryptedSenderDeviceId;
-			QMap<QString, QByteArray> senderDevices;
-			runDatabase([&](MatrixDatabase &database) {
-				senderDevices = database.loadDeviceKeysForUser(sender);
-			});
+			const QMap<QString, QByteArray> senderDevices = senderDevicesByUser.value(sender);
 			for (auto deviceIt = senderDevices.constBegin(); deviceIt != senderDevices.constEnd(); ++deviceIt) {
 				const QJsonObject deviceKeys = QJsonDocument::fromJson(deviceIt.value()).object()
 					.value(QStringLiteral("keys")).toObject();
@@ -4398,11 +4667,8 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			if (decryptedSenderDeviceId.isEmpty())
 				qWarning() << "[Matrix-E2EE] accepting unmapped Olm pre-key message for inbound session:"
 					<< sender;
-			if (!sender.isEmpty() && !senderKey.isEmpty() && messageType >= 0 && !body.isEmpty())
-				runDatabase([&](MatrixDatabase &database) {
-					plaintext = FOlmCrypto.decryptOlm(database, sender, senderKey,
-						messageType, body, olmSessionId, decryptedSenderDeviceId);
-				});
+			if (olmDecryptAttempted)
+				plaintext = predecryptedPlaintext;
 			QJsonParseError decryptError;
 			const QJsonDocument decryptedDocument = QJsonDocument::fromJson(plaintext, &decryptError);
 			if (decryptError.error != QJsonParseError::NoError || !decryptedDocument.isObject()) {
@@ -4663,28 +4929,46 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			}
 			else if (toDeviceType == QStringLiteral("m.key.verification.mac") &&
 				FSasStates.value(transactionId) == QStringLiteral("key_received")) {
-				QByteArray deviceKeysJson;
 				const QJsonObject macs = content.value(QStringLiteral("mac")).toObject();
-				bool deviceKeysLoaded = false;
-				runDatabase([&](MatrixDatabase &database) {
-					deviceKeysLoaded = database.loadDeviceKeys(sender, deviceId, deviceKeysJson);
-				});
+				QByteArray storedDeviceKeysJson;
+				QMap<QString, QByteArray> storedCrossSigningKeys;
+				bool cachedVerificationKeysLoaded = false;
+			// Query responses may be present before their signatures and persistence
+			// have been accepted. Always load the trusted local snapshot as one batched
+			// handoff; use the response for MAC verification, but never trust it for the
+			// local-device trust update unless its signing identity matches that snapshot.
+			 runDatabaseNamedCall("verification.mac_keys", [&](MatrixDatabase &database) {
+				cachedVerificationKeysLoaded = database.loadVerificationMacKeys(sender,
+					deviceId, storedDeviceKeysJson, storedCrossSigningKeys);
+			});
 				QJsonObject queriedKeys = FVerificationKeyQueryResponses.value(
 					sender + QLatin1Char('\n') + deviceId);
 				if (queriedKeys.isEmpty())
 					queriedKeys = FVerificationKeyQueryResponses.value(sender + QLatin1Char('\n'));
-				QJsonObject remoteKeys = queriedKeys.value(QStringLiteral("device_keys"))
+				QJsonObject queriedDevice = queriedKeys.value(QStringLiteral("device_keys"))
 					.toObject().value(sender).toObject().value(deviceId).toObject()
 					.value(QStringLiteral("keys")).toObject();
-				if (remoteKeys.isEmpty())
-					remoteKeys = deviceKeysLoaded ? QJsonDocument::fromJson(deviceKeysJson).object()
-						.value(QStringLiteral("keys")).toObject() : QJsonObject();
-				const QJsonObject queriedMaster = queriedKeys.value(QStringLiteral("master_keys"))
+				QJsonObject remoteKeys = queriedDevice;
+				if (remoteKeys.isEmpty() && !storedDeviceKeysJson.isEmpty()) {
+					queriedDevice = QJsonDocument::fromJson(storedDeviceKeysJson).object()
+						.value(QStringLiteral("keys")).toObject();
+					remoteKeys = queriedDevice;
+				}
+			QJsonObject queriedMaster = queriedKeys.value(QStringLiteral("master_keys"))
 					.toObject().value(sender).toObject();
-				const QJsonObject queriedSelfSigning = queriedKeys.value(QStringLiteral("self_signing_keys"))
+			QJsonObject queriedSelfSigning = queriedKeys.value(QStringLiteral("self_signing_keys"))
 					.toObject().value(sender).toObject();
-				const QJsonObject queriedUserSigning = queriedKeys.value(QStringLiteral("user_signing_keys"))
+			QJsonObject queriedUserSigning = queriedKeys.value(QStringLiteral("user_signing_keys"))
 					.toObject().value(sender).toObject();
+				const auto storedCrossSigningObject = [&storedCrossSigningKeys](const QString &type) {
+					return QJsonDocument::fromJson(storedCrossSigningKeys.value(type)).object();
+				};
+			if (queriedMaster.isEmpty())
+				queriedMaster = storedCrossSigningObject(QStringLiteral("master"));
+			if (queriedSelfSigning.isEmpty())
+				queriedSelfSigning = storedCrossSigningObject(QStringLiteral("self_signing"));
+			if (queriedUserSigning.isEmpty())
+				queriedUserSigning = storedCrossSigningObject(QStringLiteral("user_signing"));
 				auto addQueriedCrossSigningKeys = [&remoteKeys](const QJsonObject &crossSigningKey) {
 					const QJsonObject keys = crossSigningKey.value(QStringLiteral("keys")).toObject();
 					for (auto keyIt = keys.constBegin(); keyIt != keys.constEnd(); ++keyIt)
@@ -4693,21 +4977,6 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 				addQueriedCrossSigningKeys(queriedMaster);
 				addQueriedCrossSigningKeys(queriedSelfSigning);
 				addQueriedCrossSigningKeys(queriedUserSigning);
-				for (const QString &crossSigningType : {QStringLiteral("master"),
-					QStringLiteral("self_signing"), QStringLiteral("user_signing")}) {
-					QByteArray crossSigningJson;
-					bool crossSigningLoaded = false;
-					runDatabase([&](MatrixDatabase &database) {
-						crossSigningLoaded = database.loadCrossSigningKey(sender,
-							crossSigningType, crossSigningJson);
-					});
-					if (!crossSigningLoaded)
-						continue;
-					const QJsonObject crossSigningKeys = QJsonDocument::fromJson(crossSigningJson)
-						.object().value(QStringLiteral("keys")).toObject();
-					for (auto keyIt = crossSigningKeys.constBegin(); keyIt != crossSigningKeys.constEnd(); ++keyIt)
-						remoteKeys.insert(keyIt.key(), keyIt.value());
-				}
 				const QByteArray macInfo = QStringLiteral("MATRIX_KEY_VERIFICATION_MAC%1%2%3%4%5")
 					.arg(sender, deviceId, FUserId, FDeviceId, transactionId).toUtf8();
 				qWarning() << "[Matrix-E2EE] SAS MAC info role order:"
@@ -4717,10 +4986,10 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 				for (auto macIt = macs.constBegin(); macIt != macs.constEnd(); ++macIt)
 					if (macIt.key() != QStringLiteral("keys"))
 						receivedMacKeys.append(macIt.key());
-				qWarning() << "[Matrix-E2EE] SAS MAC key sets:"
+				qWarning() << "[Matrix-E2EE] SAS key sets:"
 					<< "received:" << receivedMacKeys
 					<< "remote:" << remoteKeys.keys()
-					<< "remoteKeysLoaded:" << deviceKeysLoaded;
+					<< "remoteKeysLoaded:" << !remoteKeys.isEmpty();
 				bool valid = !macs.isEmpty() && !remoteKeys.isEmpty();
 				bool missingKey = false;
 				QStringList keyIds;
@@ -4781,6 +5050,33 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 					valid = false;
 				if (valid) {
 					nextState = QStringLiteral("mac_verified");
+					if (cachedVerificationKeysLoaded && !queriedDevice.isEmpty()) {
+						const QString identityKey = queriedDevice.value(
+							QStringLiteral("ed25519:%1").arg(deviceId)).toString();
+						const QJsonObject storedDeviceKeys = QJsonDocument::fromJson(
+							storedDeviceKeysJson).object().value(QStringLiteral("keys")).toObject();
+						const QString storedIdentityKey = storedDeviceKeys.value(
+							QStringLiteral("ed25519:%1").arg(deviceId)).toString();
+						if (sender == FUserId && !identityKey.isEmpty() &&
+							identityKey == storedIdentityKey) {
+							bool trustSaved = false;
+							runDatabaseNamedCall("verification.mac_trust", [&](MatrixDatabase &database) {
+								trustSaved = database.saveDeviceTrust(sender, deviceId, identityKey,
+									QStringLiteral("verified"));
+							});
+							if (trustSaved)
+								nextState = QStringLiteral("verified");
+							if (trustSaved) {
+								const QJsonObject master = queriedMaster.isEmpty()
+									? FVerificationKeyQueryResponses.value(FUserId + QLatin1Char('\n'))
+										.value(QStringLiteral("master_keys")).toObject()
+										.value(FUserId).toObject()
+									: queriedMaster;
+								if (!master.isEmpty())
+									uploadOwnMasterKeySignature(master);
+							}
+						}
+					}
 					if (FSasStates.value(transactionId) == QStringLiteral("mac_sent")) {
 						const QJsonObject done{{QStringLiteral("transaction_id"), transactionId},
 							{QStringLiteral("from_device"), FDeviceId}};
@@ -4803,38 +5099,6 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 						sender, deviceId, done);
 					if (doneSent)
 						qWarning() << "[Matrix-E2EE] SAS done sent after peer done:" << transactionId;
-				}
-				if (doneSent) {
-					QByteArray deviceKeysJson;
-					bool deviceKeysLoaded = false;
-					runDatabase([&](MatrixDatabase &database) {
-						deviceKeysLoaded = database.loadDeviceKeys(sender, deviceId, deviceKeysJson);
-					});
-					const QJsonObject remoteKeys = deviceKeysLoaded ? QJsonDocument::fromJson(deviceKeysJson).object()
-						.value(QStringLiteral("keys")).toObject() : QJsonObject();
-					const QString identityKey = remoteKeys.value(QStringLiteral("ed25519:%1").arg(deviceId)).toString();
-					bool trustSaved = false;
-					runDatabase([&](MatrixDatabase &database) {
-						trustSaved = database.saveDeviceTrust(sender, deviceId, identityKey,
-							QStringLiteral("verified"));
-					});
-					if (!identityKey.isEmpty() && trustSaved)
-						nextState = QStringLiteral("verified");
-					if (sender == FUserId && !identityKey.isEmpty() && trustSaved) {
-						QByteArray masterJson;
-						bool masterLoaded = false;
-						runDatabase([&](MatrixDatabase &database) {
-							masterLoaded = database.loadCrossSigningKey(FUserId,
-								QStringLiteral("master"), masterJson);
-						});
-						QJsonObject master = masterLoaded
-							? QJsonDocument::fromJson(masterJson).object() : QJsonObject();
-						if (master.isEmpty())
-							master = FVerificationKeyQueryResponses.value(FUserId + QLatin1Char('\n'))
-								.value(QStringLiteral("master_keys")).toObject().value(FUserId).toObject();
-						if (!master.isEmpty())
-							uploadOwnMasterKeySignature(master);
-					}
 				}
 			}
 			else if (toDeviceType == QStringLiteral("m.key.verification.cancel")) {
@@ -4911,66 +5175,48 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			const auto roomIt = FRooms.constFind(roomId);
 			if (roomIt == FRooms.constEnd() || !roomIt->isJoined)
 				continue;
-			bool senderJoined = false;
-			for (const ProtocolRosterEntry &member : roomIt->members) {
-				if (member.id == sender && member.isValid) {
-					senderJoined = true;
-					break;
-				}
-			}
+			const bool senderJoined = std::any_of(roomIt->members.cbegin(), roomIt->members.cend(),
+				[&sender](const ProtocolRosterEntry &member) {
+					return member.id == sender && member.isValid;
+				});
 			if (!senderJoined)
-				continue;
-			QString storedRoomId;
-			QString storedSenderKey;
-			QByteArray storedPickle;
-			bool sessionLoaded = false;
-			runDatabase([&](MatrixDatabase &database) {
-				sessionLoaded = database.loadMegolmSession(sessionId, storedRoomId,
-					storedSenderKey, storedPickle);
-			});
-			if (!sessionLoaded || storedRoomId != roomId || storedSenderKey.isEmpty())
 				continue;
 			QJsonParseError localIdentityError;
 			const QString localCurveKey = QJsonDocument::fromJson(FOlmCrypto.identityKeysJson(),
 				&localIdentityError).object().value(QStringLiteral("curve25519")).toString();
-			bool requesterVerified = false;
-			bool previouslyShared = false;
-			int previousShareIndex = -1;
-			runDatabase([&](MatrixDatabase &database) {
-				requesterVerified = database.isDeviceVerified(sender, deviceId);
-				previouslyShared = database.wasMegolmKeyShared(sessionId, sender, deviceId);
-				if (previouslyShared)
-					previousShareIndex = database.megolmKeyShareIndex(sessionId, sender, deviceId);
-			});
-			if (sender == FUserId && !requesterVerified)
-				requesterVerified = isOwnDeviceCrossSigningVerified(deviceId);
-			if ((!requesterVerified && !previouslyShared) ||
-				(sender != FUserId && storedSenderKey != localCurveKey)) {
-				qWarning() << "[Matrix-E2EE] rejected room-key request from untrusted device or non-owner:"
-					<< sender << deviceId << roomId << sessionId;
-				continue;
-			}
-			bool requestKnown = false;
-			runDatabase([&](MatrixDatabase &database) {
-				requestKnown = database.hasKeyRequest(requestId);
-			});
-			bool requestSaved = false;
-			if (!requestKnown)
-				runDatabase([&](MatrixDatabase &database) {
-					requestSaved = database.saveKeyRequest(requestId, sender, deviceId, roomId, sessionId);
-				});
-			if (!requestId.isEmpty() && !requestKnown && requestSaved) {
-				FPendingKeyRequests.insert(requestId, QJsonObject{
-					{QStringLiteral("sender"), sender},
-					{QStringLiteral("device_id"), deviceId},
-					{QStringLiteral("room_id"), roomId},
-					{QStringLiteral("session_id"), sessionId}});
-				emit roomKeyRequestReceived(sender, deviceId, roomId, sessionId, requestId);
-				sendForwardedRoomKey(sender, deviceId, roomId, sessionId, requestId,
-					static_cast<quint32>(qMax(0, previouslyShared ? previousShareIndex : 0)));
-				queryDeviceKeys(sender, deviceId);
-			}
+		bool crossSigningVerified = false;
+		if (sender == FUserId)
+			crossSigningVerified = isOwnDeviceCrossSigningVerified(deviceId);
+		const QString localUserId = FUserId;
+		MatrixStoredKeyRequestState requestState;
+		bool keyRequestStateLoaded = false;
+		runDatabase([&](MatrixDatabase &database) {
+			keyRequestStateLoaded = database.loadAndRegisterKeyRequest(requestId, sender,
+				deviceId, roomId, sessionId, localUserId, localCurveKey,
+				crossSigningVerified, requestState);
+		});
+		if (!keyRequestStateLoaded || requestState.roomId != roomId ||
+			requestState.senderKey.isEmpty() || !requestState.hasMegolmPickle)
 			continue;
+		if ((!requestState.requesterVerified && !requestState.previouslyShared) ||
+			!requestState.requestAuthorized) {
+			qWarning() << "[Matrix-E2EE] rejected room-key request from untrusted device or non-owner:"
+				<< sender << deviceId << roomId << sessionId;
+			continue;
+		}
+		if (!requestState.requestKnown && requestState.requestSaved) {
+			FPendingKeyRequests.insert(requestId, QJsonObject{
+				{QStringLiteral("sender"), sender},
+				{QStringLiteral("device_id"), deviceId},
+				{QStringLiteral("room_id"), roomId},
+				{QStringLiteral("session_id"), sessionId}});
+			emit roomKeyRequestReceived(sender, deviceId, roomId, sessionId, requestId);
+			sendForwardedRoomKey(sender, deviceId, roomId, sessionId, requestId,
+				static_cast<quint32>(qMax(0, requestState.previouslyShared
+					? requestState.previousShareIndex : 0)));
+			queryDeviceKeys(sender, deviceId);
+		}
+		continue;
 		}
 		if (toDeviceType == QStringLiteral("m.forwarded_room_key")) {
 			const QString forwardingUser = toDeviceEvent.value(QStringLiteral("sender")).toString();
@@ -5114,16 +5360,27 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 		QByteArray sessionPickle;
 		const bool sessionPrepared = FOlmCrypto.prepareMegolmSession(sessionId,
 			sessionKey.toUtf8(), sessionPickle);
-		bool sessionSaved = false;
-		if (sessionPrepared)
-			runDatabase([&](MatrixDatabase &database) {
-				sessionSaved = database.saveMegolmSession(sessionId, roomId, senderKey, sessionPickle,
-				senderClaimedEd25519,
-				QString::fromUtf8(QJsonDocument(QJsonArray{senderKey}).toJson(QJsonDocument::Compact)));
-			});
-		if (sessionPrepared && sessionSaved) {
-			retryPendingEncryptedEvents(roomId, sessionId);
-			cancelMissingRoomKeyRequest(roomId, senderKey, sessionId);
+		const QString forwardingChain = QString::fromUtf8(
+			QJsonDocument(QJsonArray{senderKey}).toJson(QJsonDocument::Compact));
+		if (sessionPrepared) {
+			pendingToDeviceMegolmSessions.append({sessionId, roomId, senderKey, sessionPickle,
+				senderClaimedEd25519, forwardingChain});
+		} else {
+			qWarning() << "[Matrix-E2EE] failed to prepare inbound Megolm room key:" << sessionId;
+		}
+	}
+	if (!pendingToDeviceMegolmSessions.isEmpty()) {
+		bool sessionsSaved = false;
+		runDatabaseNamedCall("sync.to_device_megolm_persist", [&](MatrixDatabase &database) {
+			sessionsSaved = database.saveMegolmSessionsBatch(pendingToDeviceMegolmSessions);
+		});
+		if (sessionsSaved) {
+			for (const MatrixInboundMegolmSession &session : std::as_const(pendingToDeviceMegolmSessions)) {
+				retryPendingEncryptedEvents(session.roomId, session.sessionId);
+				cancelMissingRoomKeyRequest(session.roomId, session.senderKey, session.sessionId);
+			}
+		} else {
+			qWarning() << "[Matrix-E2EE] failed to persist inbound Megolm room-key batch";
 		}
 	}
 
@@ -5166,13 +5423,6 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 
 	QMap<QString, QList<MatrixTimelineEvent>> persistentEvents;
 	QList<MatrixMegolmDecryption> pendingMegolmDecryption;
-	bool syncMetadataStarted = false;
-	runDatabase([&](MatrixDatabase &database) {
-		syncMetadataStarted = database.beginSyncMetadataBatch();
-	});
-	if (!syncMetadataStarted)
-		qWarning() << "Failed to begin Matrix sync metadata transaction";
-	MatrixSyncStateBatch syncStateBatch;
 	QList<QString> joinedRoomIds;
 	joinedRoomIds.reserve(joined.size());
 	if (!FActiveRoomId.isEmpty() && joined.contains(FActiveRoomId))
@@ -5205,16 +5455,8 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	QMap<QString, QByteArray> sessionPickles;
 	QMap<QString, QString> storedClaimedEd25519;
 	QMap<QString, QString> storedForwardingChains;
-	runDatabase([&](MatrixDatabase &database) {
-		database.loadMegolmSessions(syncMegolmSessionIds, storedRoomIds, storedSenderKeys,
-			sessionPickles, &storedClaimedEd25519, &storedForwardingChains);
-	});
 	QMap<QString, QString> storedBoundaryPrevBatches;
 	QMap<QString, bool> storedBoundaryLimited;
-	runDatabase([&](MatrixDatabase &database) {
-		database.loadRoomTimelineBoundaries(joinedRoomIds, storedBoundaryPrevBatches,
-			storedBoundaryLimited);
-	});
 	QMap<QString, QSet<QString>> historicalNameRequests;
 	for (const QString &roomId : joinedRoomIds) {
 		const QJsonArray timelineEvents = joined.value(roomId).toObject()
@@ -5227,9 +5469,16 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 		}
 	}
 	QMap<QString, QMap<QString, QList<MatrixMemberDisplayNameVersion>>> historicalNames;
-	runDatabase([&](MatrixDatabase &database) {
-		database.historicalMemberDisplayNameHistoryBatch(historicalNameRequests, historicalNames);
-	});
+	if (!joinedRoomIds.isEmpty()) {
+		runDatabase([&](MatrixDatabase &database) {
+			database.loadMegolmSessions(syncMegolmSessionIds, storedRoomIds, storedSenderKeys,
+				sessionPickles, &storedClaimedEd25519, &storedForwardingChains);
+			database.loadRoomTimelineBoundaries(joinedRoomIds, storedBoundaryPrevBatches,
+				storedBoundaryLimited);
+			database.historicalMemberDisplayNameHistoryBatch(historicalNameRequests, historicalNames);
+		});
+	}
+
 	for (auto roomIt = historicalNames.constBegin(); roomIt != historicalNames.constEnd(); ++roomIt)
 		for (auto userIt = roomIt.value().constBegin(); userIt != roomIt.value().constEnd(); ++userIt)
 			historicalMemberNameCache.prime(roomIt.key(), userIt.key(), userIt.value());
@@ -5298,6 +5547,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			roomMetadata.topic = room.subject;
 			roomMetadata.avatarUrl = room.avatarUrl;
 			roomMetadata.membership = room.membership;
+			roomMetadata.roomType = room.roomType;
 			roomMetadata.isDirect = FDirectRoomIds.contains(room.id);
 			roomMetadata.isEncrypted = room.isEncrypted;
 			roomMetadata.encryptionStateKnown = room.encryptionStateKnown;
@@ -5353,6 +5603,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 				const QString roomType = content.value(QStringLiteral("type")).toString();
 				room.roomType = roomType;
 				const QString roomVersion = content.value(QStringLiteral("room_version")).toString();
+				roomMetadata.roomVersion = roomVersion;
 				MatrixSyncRoomType typeUpdate;
 				typeUpdate.roomId = roomId;
 				typeUpdate.roomType = roomType;
@@ -5800,50 +6051,53 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			trimMessageHistory(roomId);
 		}
 	}
-	runDatabase([&](MatrixDatabase &database) {
-		database.saveSyncStateBatch(syncStateBatch);
-	});
+	for (const MatrixTextEvent &event : events) {
+		MatrixTimelineEvent timelineEvent;
+		timelineEvent.roomId = event.roomId;
+		timelineEvent.eventId = event.eventId;
+		timelineEvent.eventType = event.eventType;
+		timelineEvent.sender = event.userId;
+		timelineEvent.originTs = event.timestamp.toLongLong();
+		timelineEvent.messageType = event.messageType;
+		timelineEvent.content = event.content;
+		timelineEvent.attachments = event.attachments;
+		for (auto metadataIt = event.metadata.constBegin(); metadataIt != event.metadata.constEnd(); ++metadataIt)
+			timelineEvent.metadata.insert(metadataIt.key(), metadataIt.value());
+		persistentEvents[event.roomId].append(timelineEvent);
+	}
 	QList<MatrixRoomSyncMetadata> roomMetadataBatch = roomSyncMetadata.values();
-	runDatabase([&](MatrixDatabase &database) {
-		database.saveRoomSyncMetadataBatch(roomMetadataBatch);
-	});
+	roomMetadataBatch.append(invitedRoomMetadataBatch);
+	roomMetadataBatch.append(departedRoomMetadataBatch);
+	QList<MatrixTimelineEvent> syncEvents;
+	for (auto it = persistentEvents.constBegin(); it != persistentEvents.constEnd(); ++it)
+		syncEvents.append(it.value());
 	bool megolmPersistenceSucceeded = true;
-	if (!pendingMegolmDecryption.isEmpty()) {
-		runDatabase([&](MatrixDatabase &database) {
-			megolmPersistenceSucceeded =
-				database.persistDecryptedMegolmEvents(pendingMegolmDecryption);
-		});
-	}
-	QMap<QString, bool> megolmPersisted;
-	QMap<QString, bool> megolmReplay;
-	for (const MatrixMegolmDecryption &item : pendingMegolmDecryption) {
-		megolmPersisted.insert(item.eventId, item.persisted && megolmPersistenceSucceeded);
-		megolmReplay.insert(item.eventId, item.replayDetected);
-	}
-	for (MatrixTextEvent &event : events) {
-		if (!megolmPersisted.contains(event.eventId))
-			continue;
-		if (!megolmPersisted.value(event.eventId)) {
-			event.metadata.insert(QStringLiteral("decryption_status"), QStringLiteral("failed"));
-			event.metadata.insert(QStringLiteral("decryption_error"),
-				QStringLiteral("decrypted_event_persistence_failed"));
-			event.content.clear();
-			event.metadata.remove(QStringLiteral("body"));
-		} else if (megolmReplay.value(event.eventId)) {
-			event.metadata.insert(QStringLiteral("decryption_status"), QStringLiteral("replay"));
-			event.metadata.insert(QStringLiteral("decryption_error"),
-				QStringLiteral("message_index_event_conflict"));
-			event.content.clear();
-			event.metadata.remove(QStringLiteral("body"));
+
+	if (!nextBatch.isEmpty()) {
+		bool persistedSync = false;
+		if (FDatabaseWorker)
+			runDatabaseNamedCall("sync.persist_all", [&](MatrixDatabase &database) {
+				persistedSync = database.persistSyncBatch(syncEvents, nextBatch,
+					syncStateBatch, roomMetadataBatch, pendingMegolmDecryption);
+			});
+		if (!persistedSync) {
+			qWarning() << "Failed to persist Matrix sync state and cursor atomically";
+			emit syncError(QStringLiteral("Failed to persist Matrix sync batch"));
+			QTimer::singleShot(1000, this, [this]() { sync(); });
+			return;
 		}
-	}
-	bool metadataCommitted = false;
-	runDatabase([&](MatrixDatabase &database) {
-		metadataCommitted = database.commitSyncMetadataBatch();
-	});
-	if (!metadataCommitted) {
-		runDatabase([](MatrixDatabase &database) { database.rollbackSyncMetadataBatch(); });
-		qWarning() << "Failed to commit Matrix sync metadata transaction";
+		FSyncToken = nextBatch;
+		for (auto powerIt = roomPowerLevelsUpdates.constBegin();
+			powerIt != roomPowerLevelsUpdates.constEnd(); ++powerIt)
+			emit roomPowerLevelsChanged(powerIt.key(), powerIt.value());
+	} else {
+		if (!pendingMegolmDecryption.isEmpty() || !roomMetadataBatch.isEmpty() ||
+			!syncStateBatch.roomTypes.isEmpty() || !syncStateBatch.members.isEmpty() ||
+			!syncStateBatch.receipts.isEmpty())
+			runDatabase([&](MatrixDatabase &database) {
+				megolmPersistenceSucceeded = database.persistSyncMetadataBatch(
+					syncStateBatch, roomMetadataBatch, pendingMegolmDecryption);
+			});
 	}
 	// Emit events
 	for (const MatrixTextEvent &event : events) {
@@ -5860,28 +6114,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 			timelineEvent.metadata.insert(metadataIt.key(), metadataIt.value());
 		persistentEvents[event.roomId].append(timelineEvent);
 	}
-	QList<MatrixTimelineEvent> syncEvents;
-	for (auto it = persistentEvents.constBegin(); it != persistentEvents.constEnd(); ++it)
-		syncEvents.append(it.value());
-	if (!nextBatch.isEmpty()) {
-		QElapsedTimer persistTimer;
-		persistTimer.start();
-		bool persisted = false;
-		if (FDatabaseWorker)
-			QMetaObject::invokeMethod(FDatabaseWorker, "persistSyncBatch", Qt::BlockingQueuedConnection,
-				Q_RETURN_ARG(bool, persisted), Q_ARG(QList<MatrixTimelineEvent>, syncEvents),
-				Q_ARG(QString, nextBatch));
-		if (!persisted) {
-			qWarning() << "Failed to persist Matrix sync batch; retaining previous cursor";
-			emit syncError(QStringLiteral("Failed to persist Matrix sync batch"));
-			QTimer::singleShot(1000, this, [this]() { sync(); });
-			return;
-		}
-		FSyncToken = nextBatch;
-		for (auto powerIt = roomPowerLevelsUpdates.constBegin();
-			powerIt != roomPowerLevelsUpdates.constEnd(); ++powerIt)
-			emit roomPowerLevelsChanged(powerIt.key(), powerIt.value());
-	}
+
 	// Keep the /sync timeline cursor for a lazy /messages request when the user
 	// opens this room. Do not backfill every limited room during sync: that
 	// duplicates the initial conversation request and loads unopened history.
@@ -5892,6 +6125,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	if (!wasInitialSync)
 		emitRosterSnapshot();
 
+	reportDatabaseDispatchStats();
 	if (!events.isEmpty()) {
 		saveSyncHistoryBackup(events);
 		if (!wasInitialSync)
@@ -5906,16 +6140,38 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	});
 }
 
-void MatrixNetwork::retryPendingOlmRoomKeyEvents(const QString &userId)
+void MatrixNetwork::retryPendingOlmRoomKeyEvents(const QString &userId,
+	const QMap<QString, QByteArray> *verifiedDeviceKeys)
 {
 	if (userId.isEmpty() || !FPendingOlmRoomKeyEvents.contains(userId))
 		return;
 	const QJsonArray pending = FPendingOlmRoomKeyEvents.value(userId);
 	QJsonArray retryLater;
 	QMap<QString, QByteArray> devices;
-	runDatabase([&](MatrixDatabase &database) {
-		devices = database.loadDeviceKeysForUser(userId);
-	});
+	if (verifiedDeviceKeys)
+		devices = *verifiedDeviceKeys;
+	else
+		runDatabaseNamed("sync.to_device_retry_device_keys", [&](MatrixDatabase &database) {
+			devices = database.loadDeviceKeysForUser(userId);
+		});
+	struct PendingOlmSessionBinding {
+		QString senderKey;
+		QString deviceId;
+		bool bound = false;
+	};
+	QList<PendingOlmSessionBinding> sessionBindings;
+	QMap<QString, int> bindingIndexByKey;
+	struct PreparedPendingMegolmSession {
+		QJsonObject pendingItem;
+		QString sessionId;
+		QString roomId;
+		QString senderKey;
+		QString senderEd25519;
+		QString forwardingChain;
+		QByteArray pickle;
+		bool saved = false;
+	};
+	QList<PreparedPendingMegolmSession> preparedSessions;
 	for (const QJsonValue &pendingValue : pending) {
 		const QJsonObject item = pendingValue.toObject();
 		const QString senderKey = item.value(QStringLiteral("sender_key")).toString();
@@ -5940,19 +6196,9 @@ void MatrixNetwork::retryPendingOlmRoomKeyEvents(const QString &userId)
 			retryLater.append(pendingValue);
 			continue;
 		}
-		bool sessionBound = false;
-		runDatabase([&](MatrixDatabase &database) {
-			sessionBound = FOlmCrypto.bindOlmSessionToDevice(database, userId, senderKey, deviceId);
-		});
-		if (!sessionBound) {
-			// The authenticated PRE_KEY may already have been consumed and its
-			// Olm session can be absent from the active cache after the key query.
-			// A signed curve+ed device match plus the recipient-bound plaintext
-			// below is sufficient to import its Megolm key; don't lose the room key
-			// merely because the optional session re-keying step could not persist.
-			qWarning() << "[Matrix-E2EE] proceeding with verified room-key payload despite missing Olm session rebind:"
-				<< userId << deviceId;
-		}
+		// The authenticated PRE_KEY may already have been consumed and its Olm
+		// session may be absent from the active cache. A signed device match and
+		// the recipient-bound plaintext suffice to import the room key.
 		// PRE_KEY was consumed while creating the inbound session; validate its
 		// retained plaintext now that the sender device is bound.
 		const QJsonObject decryptedEvent = item.value(QStringLiteral("decrypted_payload")).toObject();
@@ -6004,31 +6250,41 @@ void MatrixNetwork::retryPendingOlmRoomKeyEvents(const QString &userId)
 		const bool sessionPrepared = eventType == QStringLiteral("m.room_key")
 			? FOlmCrypto.prepareMegolmSession(sessionId, sessionKey.toUtf8(), sessionPickle)
 			: FOlmCrypto.prepareExportedMegolmSession(sessionId, sessionKey.toUtf8(), sessionPickle);
-		bool sessionSaved = false;
-		if (sessionPrepared)
-			runDatabase([&](MatrixDatabase &database) {
-				sessionSaved = database.saveMegolmSession(sessionId, roomId, roomSenderKey,
-					sessionPickle, senderEd25519, QString::fromUtf8(
-						QJsonDocument(QJsonArray{senderKey}).toJson(QJsonDocument::Compact)));
-			});
-		qWarning() << "[Matrix-E2EE] delayed room-key retry result:"
-			<< "device_matched:" << !deviceId.isEmpty()
-			<< "session_bound:" << sessionBound
-			<< "payload_identity_valid:" <<
-				(decryptedEvent.value(QStringLiteral("recipient")).toString() == FUserId &&
-				 decryptedEvent.value(QStringLiteral("sender")).toString() == userId &&
-				 decryptedEvent.value(QStringLiteral("keys")).toObject()
-					.value(QStringLiteral("ed25519")).toString() == senderEd25519)
-			<< "event_type:" << eventType
-			<< "content_valid:" << (!sessionId.isEmpty() && !roomId.isEmpty() &&
-				!sessionKey.isEmpty() && !roomSenderKey.isEmpty())
-			<< "session_prepared:" << sessionPrepared
-			<< "session_saved:" << sessionSaved;
-		if (sessionSaved) {
-			retryPendingEncryptedEvents(roomId, sessionId);
-			cancelMissingRoomKeyRequest(roomId, roomSenderKey, sessionId);
-		} else
+		if (sessionPrepared) {
+			const QString bindingKey = senderKey + QLatin1Char('\n') + deviceId;
+			if (!bindingIndexByKey.contains(bindingKey)) {
+				bindingIndexByKey.insert(bindingKey, sessionBindings.size());
+				sessionBindings.append({senderKey, deviceId, false});
+			}
+			preparedSessions.append({item, sessionId, roomId, roomSenderKey,
+				senderEd25519, QString::fromUtf8(QJsonDocument(
+					QJsonArray{senderKey}).toJson(QJsonDocument::Compact)), sessionPickle});
+		} else {
+			qWarning() << "[Matrix-E2EE] delayed room-key retry could not prepare Megolm session:"
+				<< sessionId;
 			retryLater.append(pendingValue);
+		}
+	}
+	if (!preparedSessions.isEmpty()) {
+		runDatabaseNamedCall("sync.to_device_retry_persist", [&](MatrixDatabase &database) {
+			for (PendingOlmSessionBinding &binding : sessionBindings)
+				binding.bound = FOlmCrypto.bindOlmSessionToDevice(database, userId,
+					binding.senderKey, binding.deviceId);
+			for (PreparedPendingMegolmSession &session : preparedSessions)
+				session.saved = database.saveMegolmSession(session.sessionId, session.roomId,
+					session.senderKey, session.pickle, session.senderEd25519,
+					session.forwardingChain);
+		});
+		for (const PreparedPendingMegolmSession &session : std::as_const(preparedSessions)) {
+			if (session.saved) {
+				retryPendingEncryptedEvents(session.roomId, session.sessionId);
+				cancelMissingRoomKeyRequest(session.roomId, session.senderKey, session.sessionId);
+			} else {
+				qWarning() << "[Matrix-E2EE] delayed room-key retry persistence failed:"
+					<< session.sessionId;
+				retryLater.append(session.pendingItem);
+			}
+		}
 	}
 	if (retryLater.isEmpty())
 		FPendingOlmRoomKeyEvents.remove(userId);
@@ -6054,11 +6310,76 @@ void MatrixNetwork::dispatchSyncEventBatch(const QList<MatrixTextEvent> &events)
 
 QList<MatrixTextEvent> MatrixNetwork::messageHistory(const QString &roomId)
 {
-	if (!FHistoryLoadedRooms.contains(roomId)) {
-		QMetaObject::invokeMethod(this, "loadMessageHistory", Qt::QueuedConnection);
-		return FMessageHistory.value(roomId);
-	}
+	if (!FHistoryLoadedRooms.contains(roomId))
+		requestMessageHistory(roomId);
 	return FMessageHistory.value(roomId);
+}
+
+void MatrixNetwork::requestMessageHistory(const QString &roomId)
+{
+	if (roomId.isEmpty() || FHistoryLoadedRooms.contains(roomId) ||
+		FHistoryLoadRequests.contains(roomId) || !FDatabaseWorker || FUserId.isEmpty())
+		return;
+	MatrixDatabaseWorker *worker = qobject_cast<MatrixDatabaseWorker *>(FDatabaseWorker);
+	if (!worker)
+		return;
+	FHistoryLoadRequests.insert(roomId);
+	const QString profileDirectory = FDatabaseProfileDirectory;
+	const QString serverUrl = FNormalizedServerUrl;
+	const QString userId = FUserId;
+	const QPointer<MatrixNetwork> network(this);
+	const auto finishRequest = [network, roomId, serverUrl, userId](
+		const QList<MatrixTimelineEvent> &storedEvents, bool success) {
+		if (!network)
+			return;
+		network->FHistoryLoadRequests.remove(roomId);
+		if (network->FNormalizedServerUrl != serverUrl || network->FUserId != userId)
+			return;
+		if (!success)
+			return;
+		QList<MatrixTextEvent> &history = network->FMessageHistory[roomId];
+		history.clear();
+		history.reserve(storedEvents.size());
+		for (const MatrixTimelineEvent &stored : storedEvents) {
+			MatrixTextEvent event;
+			event.roomId = stored.roomId;
+			event.eventId = stored.eventId;
+			event.userId = stored.sender;
+			event.content = stored.content;
+			event.timestamp = QString::number(stored.originTs);
+			event.eventType = stored.eventType;
+			event.messageType = stored.messageType;
+			for (auto it = stored.metadata.constBegin(); it != stored.metadata.constEnd(); ++it)
+				event.metadata.insert(it.key(), it.value());
+			event.metadata.insert(QStringLiteral("historical"), true);
+			history.append(event);
+		}
+		network->FHistoryLoadedRooms.insert(roomId);
+		network->trimMessageHistory(roomId);
+		emit network->messageHistoryChanged(roomId, history);
+		if (!history.isEmpty())
+			network->scheduleHistoryBackupWrite(roomId, history);
+	};
+	const auto loadedConnection = QObject::connect(worker, &MatrixDatabaseWorker::historyLoaded,
+		this, [finishRequest, roomId](const QString &loadedRoomId,
+			const QList<MatrixTimelineEvent> &events) {
+			if (loadedRoomId == roomId)
+				finishRequest(events, true);
+		}, Qt::QueuedConnection);
+	const auto failedConnection = QObject::connect(worker, &MatrixDatabaseWorker::historyLoadFailed,
+		this, [finishRequest, roomId](const QString &failedRoomId, const QString &) {
+			if (failedRoomId == roomId)
+				finishRequest({}, false);
+		}, Qt::QueuedConnection);
+	const bool queued = QMetaObject::invokeMethod(worker,
+		[worker, profileDirectory, serverUrl, userId, roomId]() {
+			worker->loadHistory(profileDirectory, serverUrl, userId, roomId);
+		}, Qt::QueuedConnection);
+	if (!queued) {
+		QObject::disconnect(loadedConnection);
+		QObject::disconnect(failedConnection);
+		FHistoryLoadRequests.remove(roomId);
+	}
 }
 
 bool MatrixNetwork::requestUndecryptableEventKey(const QString &roomId, const QString &eventId)
@@ -6073,28 +6394,50 @@ bool MatrixNetwork::requestUndecryptableEventKey(const QString &roomId, const QS
 			break;
 		}
 	if (encryptedEvent.eventId.isEmpty()) {
-		MatrixTimelineEvent storedEvent;
-		bool found = false;
-		runDatabase([&](MatrixDatabase &database) {
-			const QList<MatrixTimelineEvent> events = database.getEvents(roomId, 0);
-			for (const MatrixTimelineEvent &event : events)
-				if (event.eventId == eventId) {
-					storedEvent = event;
-					found = true;
-					break;
-				}
-		});
-		if (!found)
+		const QString requestKey = roomId + QLatin1Char('\n') + eventId;
+		if (FPendingUndecryptableKeyLookups.contains(requestKey) || !FDatabaseWorker)
 			return false;
-		encryptedEvent.eventId = storedEvent.eventId;
-		encryptedEvent.roomId = storedEvent.roomId;
-		encryptedEvent.userId = storedEvent.sender;
-		encryptedEvent.timestamp = QString::number(storedEvent.originTs);
-		encryptedEvent.eventType = storedEvent.eventType;
-		encryptedEvent.messageType = storedEvent.messageType;
-		encryptedEvent.content = storedEvent.content;
-		for (auto it = storedEvent.metadata.constBegin(); it != storedEvent.metadata.constEnd(); ++it)
-			encryptedEvent.metadata.insert(it.key(), it.value());
+		MatrixDatabaseWorker *worker = qobject_cast<MatrixDatabaseWorker *>(FDatabaseWorker);
+		if (!worker)
+			return false;
+		FPendingUndecryptableKeyLookups.insert(requestKey);
+		const QString profileDirectory = FDatabaseProfileDirectory;
+		const QString serverUrl = FNormalizedServerUrl;
+		const QString userId = FUserId;
+		QPointer<MatrixNetwork> network(this);
+		const bool queued = QMetaObject::invokeMethod(worker,
+			[worker, network, profileDirectory, serverUrl, userId, roomId, eventId]() {
+				MatrixTimelineEvent storedEvent;
+				const bool found = worker->loadTimelineEvent(profileDirectory, serverUrl,
+					userId, roomId, eventId, storedEvent);
+				if (network)
+					QMetaObject::invokeMethod(network, [network, roomId, eventId, found, storedEvent]() {
+						if (!network)
+							return;
+						network->FPendingUndecryptableKeyLookups.remove(
+							roomId + QLatin1Char('\n') + eventId);
+						if (!found)
+							return;
+						MatrixTextEvent event;
+						event.eventId = storedEvent.eventId;
+						event.roomId = storedEvent.roomId;
+						event.userId = storedEvent.sender;
+						event.timestamp = QString::number(storedEvent.originTs);
+						event.eventType = storedEvent.eventType;
+						event.messageType = storedEvent.messageType;
+						event.content = storedEvent.content;
+						for (auto it = storedEvent.metadata.constBegin();
+							it != storedEvent.metadata.constEnd(); ++it)
+							event.metadata.insert(it.key(), it.value());
+						network->FMessageHistory[event.roomId].append(event);
+						network->requestUndecryptableEventKey(roomId, eventId);
+					}, Qt::QueuedConnection);
+			}, Qt::QueuedConnection);
+		if (!queued) {
+			FPendingUndecryptableKeyLookups.remove(requestKey);
+			return false;
+		}
+		return true;
 	}
 	if (encryptedEvent.eventType != QStringLiteral("m.room.encrypted") ||
 		encryptedEvent.metadata.value(QStringLiteral("decryption_status")).toString() ==
@@ -6527,12 +6870,10 @@ void applyStoredRoom(const MatrixStoredRoom &stored,
 }
 }
 
-void MatrixNetwork::restorePersistedRooms()
+void MatrixNetwork::restorePersistedRooms(const QList<MatrixCachedRoom> &cachedRooms)
 {
-	QList<MatrixCachedRoom> cachedRooms;
-	if (FDatabaseWorker)
-		QMetaObject::invokeMethod(FDatabaseWorker, "loadPersistedRooms", Qt::BlockingQueuedConnection,
-			Q_RETURN_ARG(QList<MatrixCachedRoom>, cachedRooms));
+	FRoomPrevBatch.clear();
+	FLimitedRooms.clear();
 	int restored = 0;
 	for (const MatrixCachedRoom &cached : cachedRooms) {
 		const MatrixStoredRoom &stored = cached.room;
@@ -6558,25 +6899,36 @@ void MatrixNetwork::restorePersistedRooms()
 
 void MatrixNetwork::restorePersistedAccountState()
 {
+	QStringList timelineRoomIds;
 	if (qEnvironmentVariableIsSet("VACUUM_MATRIX_CLEAR_SYNC_CURSOR")) {
 		bool cleared = false;
 		if (FDatabaseWorker)
-			QMetaObject::invokeMethod(FDatabaseWorker, "clearNextBatch", Qt::BlockingQueuedConnection,
-				Q_RETURN_ARG(bool, cleared));
+			runDatabaseNamedCall("restore.clear_sync_cursor", [&](MatrixDatabase &database) {
+				cleared = database.setNextBatch(QString());
+			});
 		Q_UNUSED(cleared);
 	}
-	if (FDatabaseWorker)
-		QMetaObject::invokeMethod(FDatabaseWorker, "directRooms", Qt::BlockingQueuedConnection,
-			Q_RETURN_ARG(QSet<QString>, FDirectRoomIds));
-	FHasDirectRoomData = !FDirectRoomIds.isEmpty();
-	restorePersistedRooms();
+	QList<MatrixCachedRoom> cachedRooms;
+	QSet<QString> directRoomIds;
+	QString nextBatch;
+	QString syncFilter;
 	if (FDatabaseWorker) {
-		QMetaObject::invokeMethod(FDatabaseWorker, "nextBatch", Qt::BlockingQueuedConnection,
-			Q_RETURN_ARG(QString, FSyncToken));
-		QMetaObject::invokeMethod(FDatabaseWorker, "syncFilter", Qt::BlockingQueuedConnection,
-			Q_RETURN_ARG(QString, FSyncFilterId));
+		MatrixDatabaseWorker *worker = qobject_cast<MatrixDatabaseWorker *>(FDatabaseWorker);
+		if (worker)
+			QMetaObject::invokeMethod(worker, [worker, &cachedRooms, &directRoomIds, &nextBatch,
+				&syncFilter, &timelineRoomIds]() {
+				worker->loadAccountRestoreState(cachedRooms, directRoomIds, nextBatch,
+					syncFilter, timelineRoomIds);
+			}, Qt::BlockingQueuedConnection);
 	}
+	if (qEnvironmentVariableIsSet("VACUUM_MATRIX_CLEAR_SYNC_CURSOR"))
+		nextBatch.clear();
+	FDirectRoomIds = std::move(directRoomIds);
+	FHasDirectRoomData = !FDirectRoomIds.isEmpty();
+	FSyncToken = std::move(nextBatch);
+	FSyncFilterId = std::move(syncFilter);
 	FFilterCreationAttempted = false;
+	restorePersistedRooms(cachedRooms);
 }
 
 void MatrixNetwork::trimMessageHistory(const QString &roomId)
@@ -6593,44 +6945,14 @@ void MatrixNetwork::trimMessageHistory(const QString &roomId)
 
 void MatrixNetwork::loadMessageHistory()
 {
-	QElapsedTimer loadTimer;
-	loadTimer.start();
-	FMessageHistory.clear();
-	FHistoryLoadedRooms.clear();
-	if (FUserId.isEmpty())
+	if (FUserId.isEmpty() || !FDatabaseWorker || !FHistoryLoadedRooms.isEmpty())
 		return;
-	qsizetype eventCount = 0;
 	QStringList storedRoomIds;
 	runDatabase([&](MatrixDatabase &database) {
 		storedRoomIds = database.roomIds();
 	});
-	for (const QString &roomId : storedRoomIds) {
-		QList<MatrixTextEvent> &history = FMessageHistory[roomId];
-		QList<MatrixTimelineEvent> storedEvents;
-	runDatabase([&](MatrixDatabase &database) {
-		storedEvents = database.getEvents(roomId);
-	});
-	for (const MatrixTimelineEvent &stored : storedEvents) {
-			MatrixTextEvent event;
-			event.roomId = stored.roomId;
-			event.eventId = stored.eventId;
-			event.userId = stored.sender;
-			event.content = stored.content;
-			event.timestamp = QString::number(stored.originTs);
-			event.eventType = stored.eventType;
-			event.messageType = stored.messageType;
-			for (auto it = stored.metadata.constBegin(); it != stored.metadata.constEnd(); ++it)
-				event.metadata.insert(it.key(), it.value());
-			event.metadata.insert(QStringLiteral("historical"), true);
-			history.append(event);
-			++eventCount;
-		}
-		std::sort(history.begin(), history.end(), matrixNetworkTextEventLess);
-		trimMessageHistory(roomId);
-		emit messageHistoryChanged(roomId, history);
-		scheduleHistoryBackupWrite(roomId, history);
-	}
-
+	for (const QString &roomId : storedRoomIds)
+		requestMessageHistory(roomId);
 }
 
 void MatrixNetwork::saveMessageHistory(const QString &roomId) const
@@ -6717,17 +7039,16 @@ void MatrixNetwork::flushHistoryBackupWrite(const QString &roomId)
 	matrixHistoryBackupPool().start(QRunnable::create(
 		[network, roomId, events, cachedHistory, archiveDirectory, profileDirectory,
 			serverUrl, userId, needsLegacyMerge]() {
-			QList<MatrixTextEvent> historyToSave = cachedHistory;
-			historyToSave.append(events);
 			if (needsLegacyMerge) {
 				QList<MatrixTextEvent> legacyHistory;
 				if (MatrixHistoryBackup(profileDirectory, serverUrl, userId)
 					.loadMessageHistory(roomId, legacyHistory))
-					historyToSave.append(legacyHistory);
+					MatrixHistoryBackup(archiveDirectory, serverUrl, userId)
+						.saveMessageHistory(roomId, legacyHistory);
 			}
-			if (!historyToSave.isEmpty())
+			if (!events.isEmpty())
 				MatrixHistoryBackup(archiveDirectory, serverUrl, userId)
-					.saveMessageHistory(roomId, historyToSave);
+					.appendMessageHistory(roomId, events);
 			if (network)
 				QMetaObject::invokeMethod(network.data(), [network, roomId]() {
 					if (network)
@@ -6846,14 +7167,22 @@ void MatrixNetwork::sendForwardedRoomKey(const QString &userId, const QString &d
 	QString storedClaimedEd25519;
 	QString storedForwardingChainJson;
 	bool sessionLoaded = false;
+	bool recipientKeyChanged = false;
+	QByteArray deviceKeysJson;
+	bool deviceKeysLoaded = false;
+	QString olmSessionId;
+	QByteArray olmSessionPickle;
+	bool olmSessionLoaded = false;
+	// Group independent SQLite reads into one blocking worker handoff. Keep all
+	// Olm encryption on the caller thread; only the resulting state is persisted.
 	runDatabase([&](MatrixDatabase &database) {
 		sessionLoaded = database.loadMegolmSession(sessionId, storedRoomId,
 			megolmSenderKey, storedPickle, &storedClaimedEd25519,
 			&storedForwardingChainJson);
-	});
-	bool recipientKeyChanged = false;
-	runDatabase([&](MatrixDatabase &database) {
 		recipientKeyChanged = database.deviceKeyChanged(userId, deviceId);
+		deviceKeysLoaded = database.loadDeviceKeys(userId, deviceId, deviceKeysJson);
+		olmSessionLoaded = database.loadOlmSession(userId, deviceId, olmSessionId,
+			olmSessionPickle);
 	});
 	if (!sessionLoaded || storedRoomId != roomId || megolmSenderKey.isEmpty() || recipientKeyChanged)
 		return;
@@ -6884,11 +7213,6 @@ void MatrixNetwork::sendForwardedRoomKey(const QString &userId, const QString &d
 	const QString senderEd25519 = identity.value(QStringLiteral("ed25519")).toString();
 	if (senderKey.isEmpty() || senderEd25519.isEmpty())
 		return;
-	QByteArray deviceKeysJson;
-	bool deviceKeysLoaded = false;
-	runDatabase([&](MatrixDatabase &database) {
-		deviceKeysLoaded = database.loadDeviceKeys(userId, deviceId, deviceKeysJson);
-	});
 	if (!deviceKeysLoaded)
 		return;
 	const QJsonObject deviceKeys = QJsonDocument::fromJson(deviceKeysJson).object()
@@ -6908,13 +7232,6 @@ void MatrixNetwork::sendForwardedRoomKey(const QString &userId, const QString &d
 		{QStringLiteral("type"), QStringLiteral("m.forwarded_room_key")},
 		{QStringLiteral("content"), forwardedContent}};
 	int messageType = -1;
-	QString olmSessionId;
-	QByteArray olmSessionPickle;
-	bool olmSessionLoaded = false;
-	runDatabase([&](MatrixDatabase &database) {
-		olmSessionLoaded = database.loadOlmSession(userId, deviceId, olmSessionId,
-			olmSessionPickle);
-	});
 	if (!olmSessionLoaded || FOlmCrypto.olmSessionIdWithPickle(userId, deviceId,
 		olmSessionId, olmSessionPickle).isEmpty())
 		return;
@@ -6923,12 +7240,15 @@ void MatrixNetwork::sendForwardedRoomKey(const QString &userId, const QString &d
 		QJsonDocument(olmPayload).toJson(QJsonDocument::Compact), messageType,
 		olmSessionId, encryptedOlmPickle);
 	if (!ciphertext.isEmpty()) {
-		bool olmSessionSaved = false;
+		QMap<QString, QPair<QString, QByteArray>> updatedOlmSessions;
+		updatedOlmSessions.insert(userId + QLatin1Char('\n') + deviceId,
+			qMakePair(olmSessionId, encryptedOlmPickle));
+		bool outboundStateSaved = false;
 		runDatabase([&](MatrixDatabase &database) {
-			olmSessionSaved = database.saveOlmSession(userId, deviceId, olmSessionId,
-				encryptedOlmPickle);
+			outboundStateSaved = database.persistOutboundRoomKeyDeviceUpdates(
+				sessionId, 0, updatedOlmSessions);
 		});
-		if (!olmSessionSaved)
+		if (!outboundStateSaved)
 			ciphertext.clear();
 	}
 	if (ciphertext.isEmpty() || messageType < 0)
@@ -6956,12 +7276,6 @@ void MatrixNetwork::sendForwardedRoomKey(const QString &userId, const QString &d
 	request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
 	QNetworkReply *reply = FNetworkAccessManager->put(request,
 		QJsonDocument(payload).toJson(QJsonDocument::Compact));
-	bool shareSaved = false;
-	runDatabase([&](MatrixDatabase &database) {
-		shareSaved = database.saveMegolmKeyShare(sessionId, userId, deviceId);
-	});
-	if (!shareSaved)
-		qWarning() << "[Matrix-E2EE] failed to persist forwarded Megolm share:" << sessionId;
 	reply->setProperty("requestType", QStringLiteral("to_device"));
 	reply->setProperty("requestId", requestId);
 }
@@ -6976,14 +7290,7 @@ bool MatrixNetwork::sendEncryptedToDeviceEvent(const QString &userId, const QStr
 	if (forceNewSession) {
 		const QString recoveryKey = userId + QLatin1Char('\n') + deviceId;
 		if (!FPendingForcedOlmEvents.contains(recoveryKey)) {
-			QString oldSessionId;
-			QByteArray oldSessionPickle;
-			runDatabase([&](MatrixDatabase &database) {
-				database.loadOlmSession(userId, deviceId, oldSessionId, oldSessionPickle);
-			});
 			FOlmCrypto.clearOlmSession(userId, deviceId);
-			qWarning() << "[Matrix-E2EE] replaced active outbound Olm session; preserved persisted decrypt candidates:"
-				<< userId << deviceId << oldSessionId;
 			FPendingForcedOlmEvents.insert(recoveryKey, qMakePair(eventType, eventContent));
 			claimOneTimeKey(userId, deviceId);
 		}
@@ -7180,13 +7487,27 @@ bool MatrixNetwork::distributeOutboundRoomKey(const QString &roomId, const QStri
 	QString senderEd25519 = identity.value(QStringLiteral("ed25519")).toString();
 	if (senderKey.isEmpty() || senderEd25519.isEmpty())
 		return false;
-	QByteArray ownDeviceKeysJson;
+	QMap<QString, QByteArray> recipientDeviceKeysById;
+	QMap<QString, bool> keyChangedById;
+	QMap<QString, QPair<QString, QByteArray>> olmSessionsById;
+	QList<QPair<QString, QString>> previouslySharedDevices;
+	QMap<QString, QMap<QString, QByteArray>> ownDevicesByUser;
+	QStringList memberIds;
+	const auto roomIt = FRooms.constFind(roomId);
+	if (roomIt == FRooms.constEnd() || roomIt->members.isEmpty())
+		return false;
+	for (const ProtocolRosterEntry &member : roomIt->members)
+		if (member.isValid)
+			memberIds.append(member.id);
 	runDatabase([&](MatrixDatabase &database) {
-		database.loadDeviceKeys(FUserId, FDeviceId, ownDeviceKeysJson);
+		ownDevicesByUser = database.loadDeviceKeysForUsers({FUserId});
+		database.loadOutboundRoomKeyDeviceStates(memberIds, sessionId, FUserId, FDeviceId,
+			recipientDeviceKeysById, keyChangedById, olmSessionsById, previouslySharedDevices);
 	});
-	const QJsonObject ownDeviceKeys = QJsonDocument::fromJson(ownDeviceKeysJson).object()
+	const QJsonObject ownDeviceKeysObject = QJsonDocument::fromJson(
+		ownDevicesByUser.value(FUserId).value(FDeviceId)).object()
 		.value(QStringLiteral("keys")).toObject();
-	const QString publishedSenderEd25519 = ownDeviceKeys.value(
+	const QString publishedSenderEd25519 = ownDeviceKeysObject.value(
 		QStringLiteral("ed25519:%1").arg(FDeviceId)).toString();
 	if (publishedSenderEd25519.isEmpty()) {
 		qWarning() << "[Matrix-E2EE] cannot distribute room key: published own Ed25519 device key missing"
@@ -7200,55 +7521,41 @@ bool MatrixNetwork::distributeOutboundRoomKey(const QString &roomId, const QStri
 			<< "published_key_hash:" << QCryptographicHash::hash(publishedSenderEd25519.toUtf8(), QCryptographicHash::Sha256).toHex();
 		return false;
 	}
+	QSet<QString> currentRecipients;
+	for (auto deviceIt = recipientDeviceKeysById.constBegin();
+		deviceIt != recipientDeviceKeysById.constEnd(); ++deviceIt)
+		currentRecipients.insert(deviceIt.key());
+	for (const auto &shared : previouslySharedDevices)
+		if (!currentRecipients.contains(shared.first + QLatin1Char('\n') + shared.second))
+			return false;
 	const quint32 shareIndex = static_cast<quint32>(qMax(0,
 		FOlmCrypto.outboundMegolmMessageIndexForLoadedSession(roomId)));
 	QJsonObject users;
-	const auto roomIt = FRooms.constFind(roomId);
-	if (roomIt == FRooms.constEnd() || roomIt->members.isEmpty())
-		return false;
-	QStringList memberIds;
-	for (const ProtocolRosterEntry &member : roomIt->members) {
-		if (member.isValid)
-			memberIds.append(member.id);
-	}
-	QMap<QString, QMap<QString, QByteArray>> devicesByUser;
-	if (!memberIds.isEmpty())
-		runDatabase([&](MatrixDatabase &database) {
-			devicesByUser = database.loadDeviceKeysForUsers(memberIds);
-		});
 	for (const ProtocolRosterEntry &member : roomIt->members) {
 		if (!member.isValid)
 			continue;
-		const QMap<QString, QByteArray> devices = devicesByUser.value(member.id);
-		if (devices.isEmpty()) {
-			if (member.id == FUserId)
-				continue;
-			return false;
-		}
 		QJsonObject deviceMessages;
-		for (auto deviceIt = devices.constBegin(); deviceIt != devices.constEnd(); ++deviceIt) {
-			if (member.id == FUserId && deviceIt.key() == FDeviceId)
+		bool hasKnownDevice = false;
+		for (auto deviceIt = recipientDeviceKeysById.constBegin();
+			deviceIt != recipientDeviceKeysById.constEnd(); ++deviceIt) {
+			if (!deviceIt.key().startsWith(member.id + QLatin1Char('\n')))
+				continue;
+			hasKnownDevice = true;
+			const QString deviceId = deviceIt.key().mid(member.id.size() + 1);
+			if (member.id == FUserId && deviceId == FDeviceId)
 				continue;
 			const QJsonObject deviceKeys = QJsonDocument::fromJson(deviceIt.value()).object()
 				.value(QStringLiteral("keys")).toObject();
 			const QString recipientKey = deviceKeys.value(QStringLiteral("curve25519:%1")
-				.arg(deviceIt.key())).toString();
+				.arg(deviceId)).toString();
 			const QString recipientEd25519 = deviceKeys.value(QStringLiteral("ed25519:%1")
-				.arg(deviceIt.key())).toString();
-			bool keyChanged = false;
-			runDatabase([&](MatrixDatabase &database) {
-				keyChanged = database.deviceKeyChanged(member.id, deviceIt.key());
-			});
-			QString storedSessionId;
-			QByteArray storedSessionPickle;
-			bool sessionLoaded = false;
-			runDatabase([&](MatrixDatabase &database) {
-				sessionLoaded = database.loadOlmSession(member.id, deviceIt.key(),
-					storedSessionId, storedSessionPickle);
-			});
-			if (recipientKey.isEmpty() || recipientEd25519.isEmpty() || keyChanged ||
-				!sessionLoaded || FOlmCrypto.olmSessionIdWithPickle(member.id,
-					deviceIt.key(), storedSessionId, storedSessionPickle).isEmpty())
+				.arg(deviceId)).toString();
+			const QString deviceKey = member.id + QLatin1Char('\n') + deviceId;
+			const auto olmSession = olmSessionsById.constFind(deviceKey);
+			if (recipientKey.isEmpty() || recipientEd25519.isEmpty() ||
+				keyChangedById.value(deviceKey) || olmSession == olmSessionsById.cend() ||
+				FOlmCrypto.olmSessionIdWithPickle(member.id, deviceId,
+					olmSession->first, olmSession->second).isEmpty())
 				return false;
 			const QJsonObject roomKey{{QStringLiteral("algorithm"), QStringLiteral("m.megolm.v1.aes-sha2")},
 				{QStringLiteral("room_id"), roomId}, {QStringLiteral("session_id"), sessionId},
@@ -7263,36 +7570,37 @@ bool MatrixNetwork::distributeOutboundRoomKey(const QString &roomId, const QStri
 				{QStringLiteral("type"), QStringLiteral("m.room_key")},
 				{QStringLiteral("content"), roomKey}};
 			int messageType = -1;
+			QString storedSessionId = olmSession->first;
 			QByteArray encryptedOlmPickle;
-			QByteArray ciphertext = FOlmCrypto.encryptOlmData(member.id, deviceIt.key(),
+			QByteArray ciphertext = FOlmCrypto.encryptOlmData(member.id, deviceId,
 				QJsonDocument(payload).toJson(QJsonDocument::Compact), messageType,
-				storedSessionId, encryptedOlmPickle);
-			if (!ciphertext.isEmpty()) {
-				bool olmSessionSaved = false;
-				runDatabase([&](MatrixDatabase &database) {
-					olmSessionSaved = database.saveOlmSession(member.id, deviceIt.key(),
-						storedSessionId, encryptedOlmPickle);
-				});
-				if (!olmSessionSaved)
-					ciphertext.clear();
-			}
+			storedSessionId, encryptedOlmPickle);
 			if (ciphertext.isEmpty() || messageType < 0)
 				return false;
-			bool shareSaved = false;
-			runDatabase([&](MatrixDatabase &database) {
-				shareSaved = database.saveMegolmKeyShare(sessionId, member.id, deviceIt.key(), shareIndex);
-			});
-			if (!shareSaved)
-				return false;
-			deviceMessages.insert(deviceIt.key(), QJsonObject{
+			olmSessionsById.insert(deviceKey, qMakePair(storedSessionId, encryptedOlmPickle));
+			deviceMessages.insert(deviceId, QJsonObject{
 				{QStringLiteral("algorithm"), QStringLiteral("m.olm.v1.curve25519-aes-sha2")},
 				{QStringLiteral("sender_key"), senderKey},
 				{QStringLiteral("ciphertext"), QJsonObject{{recipientKey, QJsonObject{
 					{QStringLiteral("body"), QString::fromUtf8(ciphertext)},
 					{QStringLiteral("type"), messageType}}}}}});
 		}
+		if (!hasKnownDevice) {
+			if (member.id == FUserId)
+				continue;
+			return false;
+		}
 		users.insert(member.id, deviceMessages);
 	}
+	if (!olmSessionsById.isEmpty())
+		runDatabase([&](MatrixDatabase &database) {
+			const bool saved = database.persistOutboundRoomKeyDeviceUpdates(
+				sessionId, shareIndex, olmSessionsById);
+			if (!saved)
+				olmSessionsById.clear();
+		});
+	if (olmSessionsById.isEmpty() && !users.isEmpty())
+		return false;
 	if (users.isEmpty())
 		return true;
 	int targetDeviceCount = 0;

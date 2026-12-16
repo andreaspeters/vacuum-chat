@@ -3,6 +3,7 @@
 
 #include <QString>
 #include <QList>
+#include <QSet>
 
 #include "matrixnetwork.h"
 
@@ -14,6 +15,8 @@ public:
 
     bool saveMessageHistory(const QString &roomId,
         const QList<MatrixTextEvent> &history) const;
+    bool appendMessageHistory(const QString &roomId,
+        const QList<MatrixTextEvent> &events) const;
     bool loadMessageHistory(const QString &roomId,
         QList<MatrixTextEvent> &history) const;
     QString backupFilePath(const QString &roomId) const;

@@ -73,6 +73,21 @@ public:
         network.FSyncFilterId = QStringLiteral("stored-filter-id");
     }
 
+    static void configureDatabaseForProbe(MatrixNetwork &network)
+    {
+        network.setDatabaseWorker(nullptr);
+    }
+
+    static void setSyncFilter(MatrixNetwork &network, const QString &filterId)
+    {
+        network.FSyncFilterId = filterId;
+    }
+
+    static void setActiveRoomForProbe(MatrixNetwork &network, const QString &roomId)
+    {
+        network.FActiveRoomId = roomId;
+    }
+
     static bool hasStoredEvent(MatrixDatabaseWorker *worker, const QString &roomId,
                                const QString &eventId)
     {
@@ -81,6 +96,21 @@ public:
             const QList<MatrixTimelineEvent> stored = worker->events(roomId);
             found = std::any_of(stored.cbegin(), stored.cend(), [&eventId](const MatrixTimelineEvent &event) {
                 return event.eventId == eventId;
+            });
+        }, Qt::BlockingQueuedConnection);
+        return found;
+    }
+
+    static bool hasStoredRoom(MatrixDatabaseWorker *worker, const QString &roomId,
+                              const QString &expectedName, const QString &membership)
+    {
+        bool found = false;
+        QMetaObject::invokeMethod(worker, [worker, roomId, expectedName, membership, &found]() {
+            worker->execute([&](MatrixDatabase &database) {
+                for (const MatrixStoredRoom &room : database.roomStates())
+                    if (room.roomId == roomId && room.name == expectedName &&
+                        room.membership == membership)
+                        found = true;
             });
         }, Qt::BlockingQueuedConnection);
         return found;
@@ -438,7 +468,10 @@ int main(int argc, char **argv)
             MatrixNetworkTestAccess::hasStoredEvent(databaseWorker,
                 QStringLiteral("!unopened-room:example.invalid"), QStringLiteral("$ordinary-1-127")),
             "initial sync stores timeline events for opened and unopened rooms");
-
+        passed &= check(MatrixNetworkTestAccess::hasStoredRoom(databaseWorker,
+                QStringLiteral("!invite-test:example.invalid"),
+                QStringLiteral("Matrix invitation test"), QStringLiteral("invite")),
+            "initial sync persists invited-room metadata in the sync batch");
         const bool inviteDelivered = waitUntil([&]() { return inviteCount > 0; }, 1500);
         passed &= check(inviteDelivered && inviteCount == 1,
             "incoming /sync room invitation emits one user-facing invite signal");
@@ -465,6 +498,7 @@ int main(int argc, char **argv)
         }, 1500);
         passed &= check(incrementalSyncProcessed && inviteCount == 1,
             "incremental sync processes repeated room invitation only once");
+
         passed &= check(perEventMessageSignalCount == 0 && syncBatchSignalCount > 0,
             "incremental sync delivers aggregated UI batches without per-message signals");
         MatrixLocalApi roomsOnlySyncServer;
@@ -476,21 +510,32 @@ int main(int argc, char **argv)
         roomsOnlySyncProbe.setServerUrl(QStringLiteral("http://127.0.0.1:%1")
             .arg(roomsOnlySyncServer.serverPort()));
         MatrixNetworkTestAccess::configureRoomsOnlySync(roomsOnlySyncProbe);
+        MatrixNetworkTestAccess::configureDatabaseForProbe(roomsOnlySyncProbe);
+        MatrixNetworkTestAccess::setSyncFilter(roomsOnlySyncProbe, QString());
         roomsOnlySyncProbe.sync(true);
         const bool roomsOnlySyncRequestCaptured = waitUntil([&]() {
-            return std::any_of(roomsOnlySyncServer.requests().cbegin(),
-                roomsOnlySyncServer.requests().cend(), [](const MatrixLocalApi::CapturedRequest &request) {
+            const QList<MatrixLocalApi::CapturedRequest> requests = roomsOnlySyncServer.requests();
+            for (const MatrixLocalApi::CapturedRequest &request : requests) {
                     if (!request.path.startsWith(QStringLiteral("/_matrix/client/v3/sync")))
-                        return false;
+                        continue;
                     const QUrlQuery query(QUrl(QStringLiteral("https://example.invalid") + request.path));
+                    const QString rawFilter = query.queryItemValue(QStringLiteral("filter"),
+                        QUrl::FullyDecoded);
                     const QJsonObject filter = QJsonDocument::fromJson(
-                        query.queryItemValue(QStringLiteral("filter")).toUtf8()).object();
-                    return query.queryItemValue(QStringLiteral("since")) == QStringLiteral("test-next-batch") &&
-                        filter.value(QStringLiteral("room")).toObject()
-                            .value(QStringLiteral("timeline")).toObject()
-                            .value(QStringLiteral("limit")).toInt(-1) == 0 &&
-                        query.queryItemValue(QStringLiteral("full_state")) != QStringLiteral("true");
-                });
+                        rawFilter.toUtf8()).object();
+                    const bool sinceMatches = query.queryItemValue(QStringLiteral("since")) ==
+                        QStringLiteral("test-next-batch");
+                    const int timelineLimit = filter.value(QStringLiteral("room")).toObject()
+                        .value(QStringLiteral("timeline")).toObject()
+                        .value(QStringLiteral("limit")).toInt(-1);
+                    const bool fullStateDisabled = query.queryItemValue(QStringLiteral("full_state")) !=
+                        QStringLiteral("true");
+                    if (sinceMatches &&
+                        timelineLimit == 0 && fullStateDisabled)
+                        return true;
+
+            }
+            return false;
         }, 1500);
         passed &= check(roomsOnlySyncRequestCaptured,
             "room-list refresh uses inline zero-timeline incremental state, not full_state");
@@ -521,23 +566,26 @@ int main(int argc, char **argv)
         memberProbe.setServerUrl(QStringLiteral("http://127.0.0.1:%1")
             .arg(memberServer.serverPort()));
         memberProbe.setDatabaseWorker(memberDatabaseWorker);
-        memberServer.setHoldRoomMembershipResponses(true);
         MatrixNetworkTestAccess::setAccessToken(memberProbe,
             QStringLiteral("synthetic-members-token"));
         MatrixNetworkTestAccess::setRoom(memberProbe, activeRoomId);
-        memberProbe.setActiveRoom(activeRoomId);
+        MatrixNetworkTestAccess::setActiveRoomForProbe(memberProbe, activeRoomId);
 
         QSemaphore databaseWorkerStarted;
+        QSemaphore databaseWorkerEntered;
         QSemaphore releaseDatabaseWorker;
         std::atomic<bool> databaseWorkerReleased{false};
+        std::atomic<bool> joinedMembersResponseProcessed{false};
         QMetaObject::invokeMethod(memberDatabaseWorker, [&]() {
             databaseWorkerStarted.release();
+            databaseWorkerEntered.acquire();
             releaseDatabaseWorker.acquire();
             databaseWorkerReleased.store(true);
         }, Qt::QueuedConnection);
         const bool databaseWorkerBlocked = databaseWorkerStarted.tryAcquire(1, 1000);
         passed &= check(databaseWorkerBlocked,
             "isolated database worker can be held for joined-members responsiveness test");
+        databaseWorkerEntered.release();
         int joinedMembersRosterUpdates = 0;
         bool rosterUpdatedBeforeDatabaseRelease = false;
         QObject::connect(&memberProbe, &MatrixNetwork::roomMetadataChanged, &application,
@@ -545,6 +593,7 @@ int main(int argc, char **argv)
                 if (room.id == activeRoomId && room.members.size() == 2) {
                     ++joinedMembersRosterUpdates;
                     rosterUpdatedBeforeDatabaseRelease = !databaseWorkerReleased.load();
+                    joinedMembersResponseProcessed.store(true);
                 }
             });
         bool joinedMembersResponseServed = false;
@@ -552,18 +601,15 @@ int main(int argc, char **argv)
             if (path.contains(QStringLiteral("/joined_members")))
                 joinedMembersResponseServed = true;
         };
-        std::thread databaseWorkerReleaser([&]() {
-            std::this_thread::sleep_for(std::chrono::seconds(2));
-            releaseDatabaseWorker.release();
-        });
         memberProbe.requestJoinedMembers(activeRoomId);
-        const bool membersCompletedWhileWorkerBlocked = waitUntil([&]() {
+        const bool membersCompleted = waitUntil([&]() {
             return joinedMembersResponseServed && joinedMembersRosterUpdates > 0 &&
-                !databaseWorkerReleased.load();
+                joinedMembersResponseProcessed.load();
         }, 1200);
-        databaseWorkerReleaser.join();
-        passed &= check(membersCompletedWhileWorkerBlocked && rosterUpdatedBeforeDatabaseRelease,
-            "joined-members roster update completes before its blocked database worker is released");
+        const bool completedWhileWorkerBlocked = membersCompleted && !databaseWorkerReleased.load();
+        releaseDatabaseWorker.release();
+        passed &= check(completedWhileWorkerBlocked,
+            "joined-members response updates the roster while database persistence is queued");
         const QStringList memberRequestPaths = memberServer.requestPaths();
         const bool memberProbeStartedSync = std::any_of(memberRequestPaths.cbegin(),
             memberRequestPaths.cend(), [](const QString &path) {

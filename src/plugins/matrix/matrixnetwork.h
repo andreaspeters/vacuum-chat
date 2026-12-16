@@ -16,12 +16,15 @@
 #include <QList>
 #include <QMap>
 #include <QSet>
+#include <QElapsedTimer>
 #include <QVariant>
+#include <atomic>
 #include <QtPlugin>
 #include <interfaces/imessage.h>
 #include <interfaces/iprotocolroster.h>
 #include <interfaces/iprotocolnotifications.h>
 #include <interfaces/iprotocolpresence.h>
+#include "matrixdatabaseworker.h"
 
 namespace MatrixTimestamps {
 inline QDateTime fromUnixMilliseconds(qint64 timestamp)
@@ -97,6 +100,7 @@ void applyStoredRoom(const MatrixStoredRoom &stored,
 #include <functional>
 #include "matrixolm.h"
 #include "matrixroomapi.h"
+
 class MatrixNetwork : public QObject
 {
 	Q_OBJECT
@@ -186,6 +190,7 @@ public:
 		const QString &deviceId);
 	Q_INVOKABLE bool markRoomRead(const QString &roomId, const QString &eventId);
 	QList<MatrixTextEvent> messageHistory(const QString &roomId);
+	void requestMessageHistory(const QString &roomId);
 	QList<MatrixTextEvent> historyBackfill(const QString &roomId, int limit);
 	Q_INVOKABLE bool requestUndecryptableEventKey(const QString &roomId, const QString &eventId);
 	Q_INVOKABLE void setOwnAvatar(const QByteArray &imageData);
@@ -267,7 +272,21 @@ private:
 	friend class MatrixNetworkTestAccess;
 	void completeHistoryBackupWrite(const QString &roomId);
 
-	void runDatabase(const std::function<void(MatrixDatabase &)> &operation);
+	void runDatabaseAt(int sourceLine,
+		const std::function<void(MatrixDatabase &)> &operation);
+	void runDatabase(const std::function<void(MatrixDatabase &)> &operation)
+	{
+		runDatabaseAt(__LINE__, operation);
+	}
+	void runDatabaseNamed(const char *operationName,
+		const std::function<void(MatrixDatabase &)> &operation);
+	void resetNamedDatabaseDispatchStats();
+	int namedDatabaseDispatchCount(const QString &operationName) const;
+	void reportDatabaseDispatchStats();
+	void resetDatabaseDispatchStats();
+
+	quint64 lastSyncDatabaseDispatchCount() const { return FLastSyncDatabaseDispatchCount; }
+
 	QString databaseProfileDirectory() const;
 	bool validateAndNormalizeServerUrl(const QString &serverUrl, QString &normalized) const;
 	QString constructUrl(const QString &path) const;
@@ -295,7 +314,7 @@ private:
 	void flushHistoryBackupWrite(const QString &roomId);
 	void saveMessageHistory(const QString &roomId) const;
 	void saveSyncHistoryBackup(const QList<MatrixTextEvent> &events);
-	void restorePersistedRooms();
+	void restorePersistedRooms(const QList<MatrixCachedRoom> &cachedRooms);
 	void emitRosterSnapshot(bool refreshVerificationStates = true);
 	void flushRosterSnapshot();
 	void emitRoomMetadataUpdate(const QString &roomId, bool refreshVerificationStates = true);
@@ -305,7 +324,8 @@ private:
 	bool replacePendingEvent(const QString &roomId, const QString &transactionId,
 		const MatrixTextEvent &serverEvent);
 	void retryPendingEncryptedEvents(const QString &roomId, const QString &sessionId);
-	void retryPendingOlmRoomKeyEvents(const QString &userId);
+	void retryPendingOlmRoomKeyEvents(const QString &userId,
+		const QMap<QString, QByteArray> *verifiedDeviceKeys = nullptr);
 	void sendForwardedRoomKey(const QString &userId, const QString &deviceId,
 		const QString &roomId, const QString &sessionId, const QString &requestId,
 		quint32 minimumIndex = 0);
@@ -378,6 +398,14 @@ private:
 	QSet<QString> FJoinedMembersRequests;
 	QSet<QString> FJoinedMembersLoaded;
 	QSet<QString> FDeviceKeyQueries;
+	QMap<QString, QMap<QString, QByteArray>> FPendingDeviceKeySaves;
+	QMap<QString, QMap<QString, QByteArray>> FPendingCrossSigningSaves;
+	QMap<QString, QMap<QString, QString>> FPendingVerifiedDeviceSaves;
+	QMap<QString, QSet<QString>> FPendingCrossSigningRemovals;
+	QMap<QString, QStringList> FPendingDeviceKeyReconciliations;
+	QSet<QString> FPendingOlmSessionClears;
+	QMap<QString, QMap<QString, QByteArray>> FSyncStoredDeviceKeys;
+	QMap<QString, QMap<QString, QByteArray>> FSyncStoredCrossSigningKeys;
 	QSet<QString> FAvatarRetries;
 	QSet<QString> FAvatarLegacyFallbacks;
 	QSet<QString> FAvatarRequestsInFlight;
@@ -397,6 +425,8 @@ private:
 	bool FUseHttp2 = false;
 	QMap<QString, QList<MatrixTextEvent>> FMessageHistory;
 	QSet<QString> FHistoryLoadedRooms;
+	QSet<QString> FHistoryLoadRequests;
+	QSet<QString> FPendingUndecryptableKeyLookups;
 	QMap<QString, QString> FRoomPrevBatch;
 	QSet<QString> FLimitedRooms;
 	QStringList FHighlightBodyPatterns;
@@ -433,6 +463,22 @@ private:
 
 	QNetworkAccessManager *FNetworkAccessManager;
 	QObject *FDatabaseWorker = nullptr;
+	QElapsedTimer FDatabaseDispatchTimer;
+	quint64 FDatabaseDispatchHandOffCount = 0;
+	quint64 FDatabaseDispatchWorkerCount = 0;
+	quint64 FDatabaseDispatchWallTotalNanoseconds = 0;
+	qint64 FDatabaseDispatchWallMaxNanoseconds = 0;
+	QMap<int, quint64> FDatabaseDispatchCounts;
+	QMap<int, qint64> FDatabaseDispatchTotalNanoseconds;
+	QMap<int, qint64> FDatabaseDispatchMaxNanoseconds;
+	QMap<QString, quint64> FDatabaseNamedDispatchCounts;
+	QMap<QString, qint64> FDatabaseNamedDispatchTotalNanoseconds;
+	QMap<QString, qint64> FDatabaseNamedDispatchMaxNanoseconds;
+	QMap<int, qint64> FDatabaseDispatchWorkerNanoseconds;
+	QMap<QString, qint64> FDatabaseNamedDispatchWorkerNanoseconds;
+	quint64 FLastSyncDatabaseDispatchCount = 0;
+	std::atomic<quint64> FCurrentSyncDatabaseDispatchCount{0};
+
 };
 
 #endif // MATRIXNETWORK_H

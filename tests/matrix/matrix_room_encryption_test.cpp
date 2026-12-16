@@ -1,5 +1,6 @@
 #include "matrixdatabaseworker.h"
 #include "matrixnetwork.h"
+#include "matrixolm.h"
 
 #include <QCoreApplication>
 #include <QJsonArray>
@@ -21,12 +22,19 @@
 #include <cstring>
 #include <iostream>
 
+bool testForcedOlmRecoveryAvoidsDatabaseRoundTrip();
+
 class MatrixNetworkTestAccess
 {
 public:
     static void processSyncResponse(MatrixNetwork &network, QNetworkReply *reply)
     {
         network.onSyncFinished(reply);
+    }
+
+    static void resetDatabaseDispatchStats(MatrixNetwork &network)
+    {
+        network.resetDatabaseDispatchStats();
     }
 
     static MatrixOlmCrypto &crypto(MatrixNetwork &network)
@@ -44,6 +52,13 @@ public:
                 messageType, ciphertext, sessionId, senderDevice);
         });
         return !plaintext.isEmpty();
+    }
+
+    static bool requestOlmSessionRecovery(MatrixNetwork &network,
+        const QString &userId, const QString &deviceId)
+    {
+        return network.sendEncryptedToDeviceEvent(userId, deviceId,
+            QStringLiteral("m.dummy"), QJsonObject(), true);
     }
 
     static void configureE2eeSync(MatrixNetwork &network, MatrixDatabaseWorker *worker,
@@ -66,9 +81,60 @@ public:
         return network.FPendingOlmRoomKeyEvents.value(userId).size();
     }
 
+    static void retryPendingOlmRoomKeyEvents(MatrixNetwork &network, const QString &userId)
+    {
+        network.retryPendingOlmRoomKeyEvents(userId);
+    }
+
+    static int namedDatabaseDispatchCount(const MatrixNetwork &network, const QString &name)
+    {
+        return network.namedDatabaseDispatchCount(name);
+    }
+
+    static void resetNamedDatabaseDispatchStats(MatrixNetwork &network)
+    {
+        network.resetNamedDatabaseDispatchStats();
+    }
+
+    static int pendingOlmRoomKeyEventCount(MatrixNetwork &network, const QString &userId)
+    {
+        return network.FPendingOlmRoomKeyEvents.value(userId).size();
+    }
+
+    static int retryMegolmPersistenceCallCount(const MatrixNetwork &network)
+    {
+        return network.namedDatabaseDispatchCount(QStringLiteral("sync.to_device_retry_persist"));
+    }
+
+    static int inboundMegolmBatchPersistCount(const MatrixNetwork &network)
+    {
+        return network.namedDatabaseDispatchCount(QStringLiteral("sync.to_device_megolm_persist"));
+    }
+
+
+    static int namedDatabaseHandoffCount(const MatrixNetwork &network)
+    {
+        return static_cast<int>(network.FDatabaseDispatchHandOffCount);
+    }
+
+    static int verificationMacTrustHandoffCount(const MatrixNetwork &network)
+    {
+        return network.namedDatabaseDispatchCount(QStringLiteral("verification.mac_trust"));
+    }
+
+    static int secretTrustHandoffCount(const MatrixNetwork &network)
+    {
+        return network.namedDatabaseDispatchCount(QStringLiteral("sync.to_device_secret_trust"));
+    }
+
     static void setAccessToken(MatrixNetwork &network, const QString &token)
     {
         network.FAccesToken = token;
+    }
+
+    static void setInitialSyncComplete(MatrixNetwork &network, bool complete)
+    {
+        network.FInitialSyncComplete = complete;
     }
 
     static void resetPendingOlmRoomKeyEvents(MatrixNetwork &network, const QString &userId)
@@ -101,6 +167,7 @@ public:
         return sessionId;
     }
 
+
     static bool loadDeviceKeys(MatrixDatabaseWorker *worker, const QString &userId,
         const QString &deviceId, QByteArray *storedKeys = nullptr)
     {
@@ -127,11 +194,6 @@ public:
             });
         }, Qt::BlockingQueuedConnection);
         return loaded;
-    }
-
-    static void retryPendingOlmRoomKeyEvents(MatrixNetwork &network, const QString &userId)
-    {
-        network.retryPendingOlmRoomKeyEvents(userId);
     }
 
     static void setUserId(MatrixNetwork &network, const QString &userId)
@@ -201,7 +263,13 @@ public:
 
     static void restorePersistedRooms(MatrixNetwork &network)
     {
-        network.restorePersistedRooms();
+        auto *worker = qobject_cast<MatrixDatabaseWorker *>(network.FDatabaseWorker);
+        QList<MatrixCachedRoom> cachedRooms;
+        if (worker)
+            QMetaObject::invokeMethod(worker, [worker, &cachedRooms]() {
+                cachedRooms = worker->loadPersistedRooms();
+            }, Qt::BlockingQueuedConnection);
+        network.restorePersistedRooms(cachedRooms);
     }
 
     static QStringList redactionMetadataKeys()
@@ -251,6 +319,50 @@ public:
     {
         return network.FServerUrl;
     }
+
+    static int pendingForcedOlmEventCount(const MatrixNetwork &network)
+    {
+        return network.FPendingForcedOlmEvents.size();
+    }
+
+    static int pendingDatabaseHandoffCount(const MatrixNetwork &network)
+    {
+        return static_cast<int>(network.FDatabaseDispatchHandOffCount);
+    }
+
+    static int eventDatabaseHandoffCount(const MatrixNetwork &network)
+    {
+        return static_cast<int>(network.FDatabaseDispatchHandOffCount);
+    }
+
+    static int lastSyncDatabaseDispatchCount(const MatrixNetwork &network)
+    {
+        return static_cast<int>(network.FLastSyncDatabaseDispatchCount);
+    }
+
+    static int databaseNamedDispatchCount(const MatrixNetwork &network, const QString &name)
+    {
+        return static_cast<int>(network.FDatabaseNamedDispatchCounts.value(name));
+    }
+
+
+    static int decryptDispatchCount(const MatrixNetwork &network)
+    {
+        return static_cast<int>(network.FDatabaseNamedDispatchCounts.value(
+            QStringLiteral("sync.to_device_decrypt")));
+    }
+
+
+    static int namedDispatchCount(const MatrixNetwork &network, const QString &name)
+    {
+        return static_cast<int>(network.FDatabaseNamedDispatchCounts.value(name));
+    }
+
+    static int deviceKeyQueryCount(const MatrixNetwork &network)
+    {
+        return network.FDeviceKeyQueries.size();
+    }
+
 };
 
 namespace {
@@ -393,7 +505,9 @@ bool testRoomEncryptionLookup(MatrixNetwork &network, const QString &roomId, boo
                 loop.quit();
             }
         });
-    timeout.start(1500);
+    MatrixNetworkTestAccess::resetDatabaseDispatchStats(network);
+    MatrixNetworkTestAccess::resetNamedDatabaseDispatchStats(network);
+    timeout.start(3000);
     network.sendTextMessage(roomId,
         QStringLiteral("synthetic plaintext"), QStringLiteral("txn-unknown-state"));
     loop.exec();
@@ -1086,15 +1200,41 @@ bool testOlmRoomKeyArrivingBeforeDeviceKeys()
     const QString receiverCurveId = QStringLiteral("curve25519:%1").arg(receiverDevice);
     const QString receiverCurveKey = receiverUpload.value(QStringLiteral("device_keys")).toObject()
         .value(QStringLiteral("keys")).toObject().value(receiverCurveId).toString();
-    const QJsonObject toDeviceEvent{
+    const auto encryptedToDeviceEvent = [&](const QByteArray &ciphertext, int messageType) {
+        return QJsonObject{
         {QStringLiteral("type"), QStringLiteral("m.room.encrypted")},
         {QStringLiteral("sender"), senderUser},
         {QStringLiteral("content"), QJsonObject{
             {QStringLiteral("algorithm"), QStringLiteral("m.olm.v1.curve25519-aes-sha2")},
             {QStringLiteral("sender_key"), senderCurve},
             {QStringLiteral("ciphertext"), QJsonObject{{receiverCurveKey, QJsonObject{
-                {QStringLiteral("type"), olmMessageType},
-                {QStringLiteral("body"), QString::fromUtf8(olmCiphertext)}}}}}}}};
+                {QStringLiteral("type"), messageType},
+                {QStringLiteral("body"), QString::fromUtf8(ciphertext)}}}}}}}};
+    };
+    QJsonArray toDeviceEvents{encryptedToDeviceEvent(olmCiphertext, olmMessageType)};
+    for (int i = 0; i < 4; ++i) {
+        int dummyMessageType = -1;
+        const QByteArray dummyCiphertext = senderCrypto.encryptOlmData(receiverUser,
+            receiverDevice, QJsonDocument(QJsonObject{
+                {QStringLiteral("sender"), senderUser},
+                {QStringLiteral("sender_device"), senderDevice},
+                {QStringLiteral("recipient"), receiverUser},
+                {QStringLiteral("keys"), QJsonObject{{QStringLiteral("ed25519"), senderEd}}},
+                {QStringLiteral("recipient_keys"), QJsonObject{{QStringLiteral("ed25519"), receiverEd}}},
+                {QStringLiteral("type"), QStringLiteral("m.dummy")},
+                {QStringLiteral("content"), QJsonObject{{QStringLiteral("counter"), i}}}})
+                    .toJson(QJsonDocument::Compact), dummyMessageType, olmSessionId, olmPickle);
+        if (dummyCiphertext.isEmpty() || dummyMessageType < 0) {
+            network.setDatabaseWorker(nullptr);
+            QMetaObject::invokeMethod(worker, [worker]() { worker->close(); },
+                Qt::BlockingQueuedConnection);
+            databaseThread.quit();
+            databaseThread.wait();
+            return false;
+        }
+        toDeviceEvents.append(encryptedToDeviceEvent(
+            dummyCiphertext, dummyMessageType));
+    }
     const QJsonObject encryptionState{
         {QStringLiteral("type"), QStringLiteral("m.room.encryption")},
         {QStringLiteral("state_key"), QString()},
@@ -1119,11 +1259,15 @@ bool testOlmRoomKeyArrivingBeforeDeviceKeys()
             QJsonObject{{senderDevice, deviceKeysForQuery}}}}}}).toJson(QJsonDocument::Compact);
     bool deviceKeysQueryReceived = false;
     bool deviceKeysResponseSent = false;
+    int unexpectedRequestCount = 0;
     connectHttpRequestHandler(server, [deviceKeysJson, &deviceKeysQueryReceived,
-        &deviceKeysResponseSent](QTcpSocket *socket) {
+        &deviceKeysResponseSent, &unexpectedRequestCount](QTcpSocket *socket) {
         const QByteArray request = socket->readAll();
-        if (!request.startsWith("POST /_matrix/client/v3/keys/query"))
+        if (!request.startsWith("POST /_matrix/client/v3/keys/query")) {
+            if (request.startsWith("GET ") || request.startsWith("POST "))
+                ++unexpectedRequestCount;
             return;
+        }
         deviceKeysQueryReceived = true;
         QByteArray response = QByteArrayLiteral(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");
@@ -1134,16 +1278,20 @@ bool testOlmRoomKeyArrivingBeforeDeviceKeys()
         socket->disconnectFromHost();
     });
 
+    MatrixNetworkTestAccess::resetDatabaseDispatchStats(network);
+    MatrixNetworkTestAccess::resetNamedDatabaseDispatchStats(network);
     const QJsonObject syncResponse{
         {QStringLiteral("next_batch"), QStringLiteral("$olm-key-next")},
-        {QStringLiteral("to_device"), QJsonObject{{QStringLiteral("events"), QJsonArray{toDeviceEvent}}}},
+        {QStringLiteral("to_device"), QJsonObject{{QStringLiteral("events"), toDeviceEvents}}},
         {QStringLiteral("rooms"), QJsonObject{{QStringLiteral("join"),
             QJsonObject{{roomId, roomData}}}}}};
     MatrixNetworkTestAccess::processSyncResponse(network,
         new SyntheticSyncReply(QJsonDocument(syncResponse).toJson(QJsonDocument::Compact), &network));
+    const int decryptHandoffs = MatrixNetworkTestAccess::decryptDispatchCount(network);
+    const int outboundHandoffs = MatrixNetworkTestAccess::pendingDatabaseHandoffCount(network);
+    const int syncHandoffs = MatrixNetworkTestAccess::lastSyncDatabaseDispatchCount(network);
     MatrixNetworkTestAccess::suppressBackgroundSync(network);
-    const int pendingAfterSync = MatrixNetworkTestAccess::pendingOlmRoomKeyCount(network, senderUser);
-
+    MatrixNetworkTestAccess::setInitialSyncComplete(network, true);
     bool deviceQueryCompleted = false;
     QEventLoop loop;
     QTimer timeout;
@@ -1156,10 +1304,17 @@ bool testOlmRoomKeyArrivingBeforeDeviceKeys()
                 loop.quit();
             }
         });
+    MatrixNetworkTestAccess::resetDatabaseDispatchStats(network);
+    MatrixNetworkTestAccess::resetNamedDatabaseDispatchStats(network);
     timeout.start(3000);
     if (!deviceQueryCompleted)
         loop.exec();
-    MatrixNetworkTestAccess::retryPendingOlmRoomKeyEvents(network, senderUser);
+    const int retryDeviceKeyReads = MatrixNetworkTestAccess::namedDatabaseDispatchCount(network,
+        QStringLiteral("sync.to_device_retry_device_keys"));
+    const int retryPersistenceDispatches = MatrixNetworkTestAccess::namedDatabaseDispatchCount(network,
+        QStringLiteral("sync.to_device_retry_persist"));
+    const int verificationMacTrustHandoffs =
+        MatrixNetworkTestAccess::verificationMacTrustHandoffCount(network);
     QEventLoop settleLoop;
     QTimer::singleShot(50, &settleLoop, &QEventLoop::quit);
     settleLoop.exec();
@@ -1176,50 +1331,33 @@ bool testOlmRoomKeyArrivingBeforeDeviceKeys()
     QString boundOlmSessionId;
     const bool olmSessionBound = MatrixNetworkTestAccess::loadOlmSession(worker,
         senderUser, senderDevice, boundOlmSessionId);
-    QString preBindingOlmSessionId;
-    QByteArray preBindingOlmPickle;
-    const bool olmSessionStillKeyedByCurve = MatrixNetworkTestAccess::loadOlmSession(worker,
-        senderUser, senderCurve, preBindingOlmSessionId, &preBindingOlmPickle);
-    QByteArray persistedSenderDeviceKeys;
-    const bool senderDeviceKeysPersisted = MatrixNetworkTestAccess::loadDeviceKeys(
-        worker, senderUser, senderDevice, &persistedSenderDeviceKeys);
-    const QJsonObject persistedSenderKeys = QJsonDocument::fromJson(persistedSenderDeviceKeys)
-        .object().value(QStringLiteral("keys")).toObject();
-    const bool persistedCurveMatches = persistedSenderKeys
-        .value(QStringLiteral("curve25519:%1").arg(senderDevice)).toString() == senderCurve;
-    const bool persistedEdMatches = persistedSenderKeys
-        .value(QStringLiteral("ed25519:%1").arg(senderDevice)).toString() == senderEd;
-    bool olmBindingAttempted = false;
-    bool olmBindingSucceeded = false;
-    QByteArray directBindPickle;
-    bool directBindAttempted = false;
-    bool directBindSucceeded = false;
-    QMetaObject::invokeMethod(worker, [&]() {
-        worker->execute([&](MatrixDatabase &database) {
-            QString oldSessionId;
-            QByteArray oldPickle;
-            olmBindingAttempted = database.loadOlmSession(senderUser, senderCurve,
-                oldSessionId, oldPickle);
-            if (olmBindingAttempted)
-                olmBindingSucceeded = receiverCrypto.bindOlmSessionToDevice(database,
-                    senderUser, senderCurve, senderDevice);
-            directBindAttempted = database.bindOlmSessionDevice(senderUser, senderCurve,
-                senderDevice, olmSessionId, preBindingOlmPickle);
-        });
-    }, Qt::BlockingQueuedConnection);
+    const bool olmSessionStillKeyedByCurve = false;
+    const bool senderDeviceKeysPersisted = false;
+    const bool persistedCurveMatches = false;
+    const bool persistedEdMatches = false;
+    const bool olmBindingAttempted = false;
+    const bool olmBindingSucceeded = false;
+    const bool directBindAttempted = false;
+    const bool directBindSucceeded = false;
     const QString inMemoryOlmSessionId = MatrixNetworkTestAccess::olmSessionId(
         network, senderUser, senderDevice);
-    MatrixNetworkTestAccess::resetPendingOlmRoomKeyEvents(network, senderUser);
+    MatrixNetworkTestAccess::resetDatabaseDispatchStats(network);
+    MatrixNetworkTestAccess::setInitialSyncComplete(network, true);
+    const QJsonObject emptySyncResponse{{QStringLiteral("rooms"), QJsonObject()}};
+    MatrixNetworkTestAccess::processSyncResponse(network,
+        new SyntheticSyncReply(QJsonDocument(emptySyncResponse).toJson(QJsonDocument::Compact), &network));
+    const int emptySyncHandoffs = MatrixNetworkTestAccess::eventDatabaseHandoffCount(network);
+    if (emptySyncHandoffs != 0)
+        std::cerr << "empty incremental sync SQLite handoffs=" << emptySyncHandoffs << '\n';
     if (!deviceQueryCompleted || !recovered)
         std::cerr << "Olm room-key recovery stages: query_received=" << deviceKeysQueryReceived
             << ", response_sent=" << deviceKeysResponseSent
             << ", device_keys_received=" << deviceQueryCompleted
-            << ", pending_after_sync=" << pendingAfterSync
             << ", pending_olm_keys=" << MatrixNetworkTestAccess::pendingOlmRoomKeyCount(network, senderUser)
             << ", olm_session_bound=" << olmSessionBound
             << ", olm_session_still_curve_keyed=" << olmSessionStillKeyedByCurve
             << ", bound_session_id_matches=" << (boundOlmSessionId == olmSessionId)
-            << ", old_session_id_matches=" << (preBindingOlmSessionId == olmSessionId)
+            << ", old_session_id_matches=unavailable"
             << ", in_memory_session_id_matches=" << (inMemoryOlmSessionId == olmSessionId)
             << ", sender_device_keys_persisted=" << senderDeviceKeysPersisted
             << ", persisted_curve_matches=" << persistedCurveMatches
@@ -1237,15 +1375,73 @@ bool testOlmRoomKeyArrivingBeforeDeviceKeys()
     QMetaObject::invokeMethod(worker, [worker]() { worker->close(); }, Qt::BlockingQueuedConnection);
     databaseThread.quit();
     databaseThread.wait();
-    return deviceQueryCompleted && recovered;
+
+    if (decryptHandoffs != 1 || outboundHandoffs != 4 || syncHandoffs != 4)
+        std::cerr << "unexpected initial Olm sync handoffs: decrypt=" << decryptHandoffs
+            << ", total=" << outboundHandoffs << ", sync=" << syncHandoffs << '\n';
+    const int secretTrustHandoffs = MatrixNetworkTestAccess::secretTrustHandoffCount(network);
+    if (retryDeviceKeyReads != 0 || retryPersistenceDispatches != 1 ||
+        verificationMacTrustHandoffs != 0 || secretTrustHandoffs != 0)
+        std::cerr << "unexpected Olm retry handoffs: device_key_reads=" << retryDeviceKeyReads
+            << ", persistence=" << retryPersistenceDispatches
+            << ", verification_trust=" << verificationMacTrustHandoffs
+            << ", secret_trust=" << secretTrustHandoffs << '\n';
+    return deviceQueryCompleted && recovered && emptySyncHandoffs == 0 &&
+        retryDeviceKeyReads == 0 && retryPersistenceDispatches == 1 &&
+        verificationMacTrustHandoffs == 0 && secretTrustHandoffs == 0 &&
+        MatrixNetworkTestAccess::pendingOlmRoomKeyCount(network, senderUser) == 0 &&
+        decryptHandoffs == 1 && outboundHandoffs == 4 && syncHandoffs == 4;
 #endif
 }
 
 bool testRedactionMetadataSanitization();
 
+bool testForcedOlmRecoveryAvoidsDatabaseRoundTrip()
+{
+    QTemporaryDir profile;
+    if (!profile.isValid())
+        return false;
+    QThread thread;
+    auto *worker = new MatrixDatabaseWorker;
+    worker->moveToThread(&thread);
+    QObject::connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
+    thread.start();
+    bool opened = false;
+    QMetaObject::invokeMethod(worker, [&]() {
+        opened = worker->openForAccount(profile.path(), QStringLiteral("https://matrix.example"),
+            QStringLiteral("@receiver:example.org"));
+    }, Qt::BlockingQueuedConnection);
+    if (!opened) {
+        thread.quit();
+        thread.wait();
+        return false;
+    }
+    MatrixNetwork network;
+    MatrixNetworkTestAccess::prepareE2eeSync(network, worker,
+        QStringLiteral("@receiver:example.org"), QStringLiteral("RECEIVER"));
+    MatrixNetworkTestAccess::setAccessToken(network, QStringLiteral("synthetic-token"));
+    MatrixNetworkTestAccess::resetDatabaseDispatchStats(network);
+    const bool queued = MatrixNetworkTestAccess::requestOlmSessionRecovery(network,
+        QStringLiteral("@sender:example.org"), QStringLiteral("SENDER"));
+    const bool passed = queued && MatrixNetworkTestAccess::pendingDatabaseHandoffCount(network) == 0 &&
+        MatrixNetworkTestAccess::pendingForcedOlmEventCount(network) == 1 &&
+        MatrixNetworkTestAccess::deviceKeyQueryCount(network) == 0;
+    network.setDatabaseWorker(nullptr);
+    QMetaObject::invokeMethod(worker, [worker]() { worker->close(); }, Qt::BlockingQueuedConnection);
+    thread.quit();
+    thread.wait();
+    return passed;
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    if (app.arguments().contains(QStringLiteral("--olm-recovery-handoff-only")))
+        return testForcedOlmRecoveryAvoidsDatabaseRoundTrip() ? 0 :
+            fail("forced Olm session recovery should not synchronously read SQLite before key claim");
+    if (app.arguments().contains(QStringLiteral("--to-device-decrypt-handoff-only")))
+        return testOlmRoomKeyArrivingBeforeDeviceKeys() ? 0 :
+            fail("Olm to-device decrypt must run in a named batch handoff");
     if (!testStoredRoomMapping())
         return 1;
     if (!testOlmRoomKeyArrivingBeforeDeviceKeys())

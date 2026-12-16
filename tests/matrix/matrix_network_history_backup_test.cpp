@@ -93,6 +93,10 @@ public:
     {
         network.FAccesToken = accessToken;
     }
+    static void setHistoryLoaded(MatrixNetwork &network, const QString &roomId)
+    {
+        network.FHistoryLoadedRooms.insert(roomId);
+    }
 
     static void configureInitialSync(MatrixNetwork &network, const QString &serverUrl,
         const QString &userId, const QString &accessToken)
@@ -647,6 +651,7 @@ bool persistentHistoryBackupIsMergeOnRestart()
 
     // This test seeds the network as already past initial sync, so observe
     // delivery of the first event rather than the initialSyncCompleted signal.
+    MatrixNetworkTestAccess::setHistoryLoaded(network, roomId);
     bool firstSyncEventReceived = false;
     bool firstBackupWritten = false;
     QEventLoop loop1;
@@ -678,25 +683,35 @@ bool persistentHistoryBackupIsMergeOnRestart()
     network.sync();
     if (!firstSyncEventReceived)
         loop1.exec();
+    // Prevent the successful sync's scheduled continuation from consuming the
+    // fixture's next response while waiting for the asynchronous backup write.
     MatrixNetworkTestAccess::setAccessToken(network, QString());
     if (!firstBackupWritten)
         backupLoop1.exec();
-    network.shutdown();
+    if (MatrixNetworkTestAccess::syncInFlight(network)) {
+        QEventLoop drainLoop;
+        QTimer drainTimeout;
+        drainTimeout.setSingleShot(true);
+        QObject::connect(&network, &MatrixNetwork::syncReceived, &drainLoop,
+            &QEventLoop::quit);
+        QObject::connect(&drainTimeout, &QTimer::timeout, &drainLoop,
+            &QEventLoop::quit);
+        drainTimeout.start(5000);
+        if (MatrixNetworkTestAccess::syncInFlight(network))
+            drainLoop.exec();
+    }
 
     MatrixNetwork restartedNetwork;
-    restartedNetwork.setDatabaseProfileDirectory(profileDirectory.path());
-    MatrixNetworkTestAccess::configureInitialSync(restartedNetwork, serverUrl, userId,
-        QStringLiteral("synthetic-token"));
+    MatrixNetworkTestAccess::setAccessToken(restartedNetwork, QStringLiteral("synthetic-token"));
+    restartedNetwork.setServerUrl(serverUrl);
     restartedNetwork.setHistoryBackupDirectory(archiveDirectory.path());
     QList<MatrixTextEvent> restoredAfterLogin;
     const bool restoredOnRestart =
         restartedNetwork.loadOrCreateLocalHistoryBackup(roomId, restoredAfterLogin);
     restartedNetwork.shutdown();
+    MatrixNetworkTestAccess::setAccessToken(network, QStringLiteral("synthetic-token"));
 
-    // Now we clear the in-memory room history to simulate restart while retaining sync token
-    MatrixNetworkTestAccess::clearMessageHistory(network);
-
-    // Then simulate incremental sync to fill in memory again
+    // Then simulate an incremental sync to fill in memory again
     bool incrementalSyncCompleted = false;
     bool incrementalBackupWritten = false;
     QEventLoop loop2;
@@ -721,14 +736,16 @@ bool persistentHistoryBackupIsMergeOnRestart()
     timeout2.start(5000);
     backupTimeout2.start(5000);
 
-    // Ensure the first HTTP request has been fully processed before advancing the fixture.
+    // Ensure an outstanding automatically scheduled sync has completed before
+    // starting another explicit fixture request.
     QElapsedTimer syncWait;
     syncWait.start();
     while (MatrixNetworkTestAccess::syncInFlight(network) && syncWait.elapsed() < 5000)
         QCoreApplication::processEvents(QEventLoop::AllEvents, 25);
     MatrixNetworkTestAccess::markInitialSyncComplete(network);
     MatrixNetworkTestAccess::setAccessToken(network, QStringLiteral("synthetic-token"));
-    network.sync();
+    if (!MatrixNetworkTestAccess::syncInFlight(network))
+        network.sync();
     if (!incrementalSyncCompleted)
         loop2.exec();
     MatrixNetworkTestAccess::setAccessToken(network, QString());

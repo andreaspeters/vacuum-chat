@@ -205,6 +205,15 @@ if (BUILD_TESTING)
 	target_link_libraries(matrix_history_tests PRIVATE Qt6::Core Qt6::Network Qt6::Gui Qt6::Sql)
 
 	add_matrix_plugin_test_target(matrix_sync_batch_tests "${MATRIX_TEST_SOURCE_DIR}/matrix_sync_batch_test.cpp")
+	add_executable(matrixdatabase_batch_tests EXCLUDE_FROM_ALL
+		"${MATRIX_TEST_SOURCE_DIR}/matrixdatabase_batch_test.cpp"
+		matrixdatabase.cpp)
+	target_include_directories(matrixdatabase_batch_tests PRIVATE
+		"${CMAKE_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}")
+	target_compile_features(matrixdatabase_batch_tests PRIVATE cxx_std_17)
+	target_link_libraries(matrixdatabase_batch_tests PRIVATE
+		Qt6::Core Qt6::Sql)
+	add_test(NAME matrixdatabase_batch_tests COMMAND matrixdatabase_batch_tests)
 	add_executable(matrix_member_display_name_cache_tests EXCLUDE_FROM_ALL
 		"${MATRIX_TEST_SOURCE_DIR}/matrix_member_display_name_cache_test.cpp")
 	target_include_directories(matrix_member_display_name_cache_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
