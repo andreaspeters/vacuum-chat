@@ -2,6 +2,7 @@
 #define MATRIXDATABASE_H
 
 #include "matrixmemberdisplaynameversion.h"
+#include "matrixrelationtargetbatch.h"
 
 #include <QString>
 #include <QSqlDatabase>
@@ -174,9 +175,14 @@ struct MatrixTimelineWriteStatements
     QSqlQuery timelineEvent;
     QSqlQuery materializedMessage;
     QSqlQuery timelineRelation;
+    QSqlQuery timelineEventUpdate;
+    QSqlQuery relationTargetSelect;
+    QSqlQuery relationTargetUpdate;
+    MatrixRelationTargetBatch relationTargets;
 
     explicit MatrixTimelineWriteStatements(const QSqlDatabase &database)
-        : timelineEvent(database), materializedMessage(database), timelineRelation(database)
+        : timelineEvent(database), materializedMessage(database), timelineRelation(database),
+          timelineEventUpdate(database), relationTargetSelect(database), relationTargetUpdate(database)
     {
         timelineEvent.prepare(QStringLiteral(
             "INSERT OR IGNORE INTO timeline_events "
@@ -192,7 +198,21 @@ struct MatrixTimelineWriteStatements
             "INSERT OR REPLACE INTO timeline_relations "
             "(source_event_id, room_id, target_event_id, relation_type, relation_json) "
             "VALUES (:source, :room, :target, :type, :json)"));
+        timelineEventUpdate.prepare(QStringLiteral(
+            "UPDATE timeline_events SET event_type = :event_type, sender = :sender, "
+            "origin_ts = :origin_ts, message_type = :message_type, content = :content, "
+            "metadata = :metadata WHERE room_id = :room_id AND event_id = :event_id"));
+        relationTargetSelect.prepare(QStringLiteral(
+            "SELECT metadata FROM timeline_events WHERE room_id = :room "
+            "AND event_id = :event"));
+        relationTargetUpdate.prepare(QStringLiteral(
+            "UPDATE timeline_events SET metadata = :metadata "
+            "WHERE room_id = :room AND event_id = :event"));
     }
+
+    // Applies accumulated relation dependencies once per target. Must run
+    // before the enclosing write transaction is committed.
+    bool flushRelationTargetUpdates();
 };
 
 // Database singleton for Matrix account-per-room timeline persistence
@@ -232,7 +252,8 @@ public:
     void rollbackSyncMetadataBatch();
     bool replaceTimelineEventId(const QString &roomId, const QString &oldEventId,
                                 const QString &newEventId);
-    bool updateTimelineEvent(const MatrixTimelineEvent &event);
+    bool updateTimelineEvent(const MatrixTimelineEvent &event,
+                             MatrixTimelineWriteStatements *statements = nullptr);
     bool updateTimelineEvents(const QList<MatrixTimelineEvent> &events);
     bool loadMegolmSessions(const QStringList &sessionIds,
                             QMap<QString, QString> &roomIds,

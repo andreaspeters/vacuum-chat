@@ -572,6 +572,8 @@ bool MatrixDatabase::appendTimelineEvents(const QString &roomId,
                 break;
             }
         }
+        if (success && !statements.flushRelationTargetUpdates())
+            success = false;
     }
     
     if (success) {
@@ -608,6 +610,8 @@ bool MatrixDatabase::persistHistoryBackfillPage(const QString &roomId,
                 break;
             }
         }
+        if (success && !statements.flushRelationTargetUpdates())
+            success = false;
     }
     if (success)
         success = saveRoomTimelineBoundary(roomId, nextPrevBatch, limited);
@@ -637,6 +641,8 @@ bool MatrixDatabase::persistSyncBatch(const QList<MatrixTimelineEvent> &events,
                 break;
             }
         }
+        if (success && !statements.flushRelationTargetUpdates())
+            success = false;
     }
     if (success) {
         QSqlQuery query(FDatabase);
@@ -712,6 +718,8 @@ bool MatrixDatabase::persistSyncBatch(QList<MatrixTimelineEvent> &events,
                 break;
             success = insertEvent(event, &statements);
         }
+        if (success && !statements.flushRelationTargetUpdates())
+            success = false;
     }
     if (success) {
         QSqlQuery query(FDatabase);
@@ -802,26 +810,32 @@ bool MatrixDatabase::replaceTimelineEventId(const QString &roomId, const QString
     return query.exec();
 }
 
-bool MatrixDatabase::updateTimelineEvent(const MatrixTimelineEvent &event)
+bool MatrixDatabase::updateTimelineEvent(const MatrixTimelineEvent &event,
+                                          MatrixTimelineWriteStatements *statements)
 {
     if (!event.isValid())
         return false;
     const QJsonObject metaObj = timelineMetadataObject(event.metadata);
-    QSqlQuery query(FDatabase);
-    query.prepare(QStringLiteral(
-        "UPDATE timeline_events SET event_type = :event_type, sender = :sender, "
-        "origin_ts = :origin_ts, message_type = :message_type, content = :content, "
-        "metadata = :metadata WHERE room_id = :room_id AND event_id = :event_id"));
-    query.bindValue(QStringLiteral(":event_type"), event.eventType);
-    query.bindValue(QStringLiteral(":sender"), event.sender);
-    query.bindValue(QStringLiteral(":origin_ts"), event.originTs);
-    query.bindValue(QStringLiteral(":message_type"), event.messageType);
-    query.bindValue(QStringLiteral(":content"), event.content);
-    query.bindValue(QStringLiteral(":metadata"), QString::fromUtf8(
+    QSqlQuery ownedQuery(FDatabase);
+    QSqlQuery *query = &ownedQuery;
+    if (statements) {
+        query = &statements->timelineEventUpdate;
+    } else {
+        query->prepare(QStringLiteral(
+            "UPDATE timeline_events SET event_type = :event_type, sender = :sender, "
+            "origin_ts = :origin_ts, message_type = :message_type, content = :content, "
+            "metadata = :metadata WHERE room_id = :room_id AND event_id = :event_id"));
+    }
+    query->bindValue(QStringLiteral(":event_type"), event.eventType);
+    query->bindValue(QStringLiteral(":sender"), event.sender);
+    query->bindValue(QStringLiteral(":origin_ts"), event.originTs);
+    query->bindValue(QStringLiteral(":message_type"), event.messageType);
+    query->bindValue(QStringLiteral(":content"), event.content);
+    query->bindValue(QStringLiteral(":metadata"), QString::fromUtf8(
         QJsonDocument(metaObj).toJson(QJsonDocument::Compact)));
-    query.bindValue(QStringLiteral(":room_id"), event.roomId);
-    query.bindValue(QStringLiteral(":event_id"), event.eventId);
-    return query.exec();
+    query->bindValue(QStringLiteral(":room_id"), event.roomId);
+    query->bindValue(QStringLiteral(":event_id"), event.eventId);
+    return query->exec();
 }
 
 bool MatrixDatabase::updateTimelineEvents(const QList<MatrixTimelineEvent> &events)
@@ -835,8 +849,9 @@ bool MatrixDatabase::updateTimelineEvents(const QList<MatrixTimelineEvent> &even
         return false;
 
     bool success = true;
+    MatrixTimelineWriteStatements statements(FDatabase);
     for (const MatrixTimelineEvent &event : events) {
-        if (!updateTimelineEvent(event)) {
+        if (!updateTimelineEvent(event, &statements)) {
             success = false;
             break;
         }
@@ -909,6 +924,41 @@ bool MatrixDatabase::loadMegolmSessions(const QStringList &sessionIds,
     return true;
 }
 
+bool MatrixTimelineWriteStatements::flushRelationTargetUpdates()
+{
+    if (relationTargets.isEmpty())
+        return true;
+
+    bool ok = true;
+    for (const MatrixRelationTargetUpdate &update : relationTargets.entries()) {
+        relationTargetSelect.bindValue(QStringLiteral(":room"), update.roomId);
+        relationTargetSelect.bindValue(QStringLiteral(":event"), update.targetEventId);
+        if (!relationTargetSelect.exec() || !relationTargetSelect.next())
+            continue;
+        QJsonObject targetMetadata = QJsonDocument::fromJson(
+            relationTargetSelect.value(0).toByteArray()).object();
+        for (auto depIt = update.dependencies.constBegin();
+             depIt != update.dependencies.constEnd(); ++depIt) {
+            QJsonArray dependencies = targetMetadata.value(depIt.key()).toArray();
+            for (const QString &eventId : depIt.value())
+                if (!dependencies.contains(eventId))
+                    dependencies.append(eventId);
+            targetMetadata.insert(depIt.key(), dependencies);
+        }
+        relationTargetUpdate.bindValue(QStringLiteral(":metadata"),
+            QString::fromUtf8(QJsonDocument(targetMetadata).toJson(QJsonDocument::Compact)));
+        relationTargetUpdate.bindValue(QStringLiteral(":room"), update.roomId);
+        relationTargetUpdate.bindValue(QStringLiteral(":event"), update.targetEventId);
+        if (!relationTargetUpdate.exec()) {
+            qWarning() << "Failed to update timeline relation target:"
+                       << relationTargetUpdate.lastError();
+            ok = false;
+        }
+    }
+    relationTargets.clear();
+    return ok;
+}
+
 bool MatrixDatabase::insertEvent(const MatrixTimelineEvent &event,
                                   MatrixTimelineWriteStatements *statements)
 {
@@ -917,7 +967,8 @@ bool MatrixDatabase::insertEvent(const MatrixTimelineEvent &event,
     std::unique_ptr<MatrixTimelineWriteStatements> owned;
     if (!statements) {
         owned = std::make_unique<MatrixTimelineWriteStatements>(FDatabase);
-        statements = owned.get();
+        const bool ok = insertEvent(event, owned.get());
+        return ok && owned->flushRelationTargetUpdates();
     }
 
     const QJsonObject metaObj = timelineMetadataObject(event.metadata);
@@ -989,30 +1040,9 @@ bool MatrixDatabase::insertEvent(const MatrixTimelineEvent &event,
             dependencyKey = QStringLiteral("reaction_event_ids");
         else if (relationType == QStringLiteral("m.redaction"))
             dependencyKey = QStringLiteral("redaction_event_ids");
-        if (!dependencyKey.isEmpty()) {
-            QSqlQuery targetQuery(FDatabase);
-            targetQuery.prepare("SELECT metadata FROM timeline_events WHERE room_id = :room "
-                                "AND event_id = :event");
-            targetQuery.bindValue(":room", event.roomId);
-            targetQuery.bindValue(":event", targetEventId);
-            if (targetQuery.exec() && targetQuery.next()) {
-                QJsonObject targetMetadata = QJsonDocument::fromJson(
-                    targetQuery.value(0).toByteArray()).object();
-                QJsonArray dependencies = targetMetadata.value(dependencyKey).toArray();
-                if (!dependencies.contains(event.eventId))
-                    dependencies.append(event.eventId);
-                targetMetadata.insert(dependencyKey, dependencies);
-                QSqlQuery updateQuery(FDatabase);
-                updateQuery.prepare("UPDATE timeline_events SET metadata = :metadata "
-                                    "WHERE room_id = :room AND event_id = :event");
-                updateQuery.bindValue(":metadata", QString::fromUtf8(
-                    QJsonDocument(targetMetadata).toJson(QJsonDocument::Compact)));
-                updateQuery.bindValue(":room", event.roomId);
-                updateQuery.bindValue(":event", targetEventId);
-                if (!updateQuery.exec())
-                    qWarning() << "Failed to update timeline relation target:" << updateQuery.lastError();
-            }
-        }
+        if (!dependencyKey.isEmpty())
+            statements->relationTargets.add(event.roomId, targetEventId,
+                                            dependencyKey, event.eventId);
     }
     
     return true;

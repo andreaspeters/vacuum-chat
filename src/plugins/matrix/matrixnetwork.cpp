@@ -4297,6 +4297,9 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	}
 	QString nextBatch = obj.value("next_batch").toString();
 	QList<MatrixTextEvent> events;
+	// Redactions are collected here and written in one worker roundtrip after
+	// the timeline loop instead of one blocking UPDATE per redaction event.
+	QList<MatrixTimelineEvent> redactionUpdates;
 	MatrixMemberDisplayNameCache historicalMemberNameCache;
 	const MatrixMemberDisplayNameCache::HistoryLoader loadHistoricalMemberNames =
 		[this](const QString &roomId, const QString &userId) {
@@ -5875,9 +5878,7 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 						for (auto metadataIt = redacted->metadata.constBegin();
 							metadataIt != redacted->metadata.constEnd(); ++metadataIt)
 							replacement.metadata.insert(metadataIt.key(), metadataIt.value());
-						runDatabase([&](MatrixDatabase &database) {
-							database.updateTimelineEvent(replacement);
-						});
+						redactionUpdates.append(replacement);
 					}
 					emit messageHistoryChanged(roomId, history);
 				}
@@ -6072,6 +6073,12 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	for (auto it = persistentEvents.constBegin(); it != persistentEvents.constEnd(); ++it)
 		syncEvents.append(it.value());
 	bool megolmPersistenceSucceeded = true;
+
+	if (!redactionUpdates.isEmpty()) {
+		runDatabaseNamedCall("sync.redaction_updates", [&](MatrixDatabase &database) {
+			database.updateTimelineEvents(redactionUpdates);
+		});
+	}
 
 	if (!nextBatch.isEmpty()) {
 		bool persistedSync = false;
