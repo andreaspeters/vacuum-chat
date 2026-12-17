@@ -168,6 +168,38 @@ include("src/translations/languages.cmake")
 include_directories(BEFORE "${CMAKE_BINARY_DIR}/src")
 include_directories("${CMAKE_SOURCE_DIR}/src")
 
+if (OS2)
+	# Static OpenSSL on OS/2 links libcrypto.a, which references pthread
+	# functions through an OMF import library living next to that archive.
+	# FindOpenSSL does not know about it, so attach it once to the imported
+	# target.  Every consumer of OpenSSL::Crypto then gets the required link
+	# order (crypto archive first, pthread import after it); without this the
+	# OS/2 linker reports E2028 for every _pthread_* symbol.
+	find_package(OpenSSL QUIET)
+	if (OpenSSL_FOUND)
+		get_filename_component(_vacuum_openssl_lib_dir
+			"${OPENSSL_CRYPTO_LIBRARY}" DIRECTORY)
+		set(_vacuum_os2_pthread_implib "${_vacuum_openssl_lib_dir}/pthreads_s.a")
+		if (NOT EXISTS "${_vacuum_os2_pthread_implib}")
+			message(FATAL_ERROR
+				"Missing OS/2 pthread OMF import library: ${_vacuum_os2_pthread_implib}")
+		endif()
+		set_property(TARGET OpenSSL::Crypto APPEND PROPERTY
+			INTERFACE_LINK_LIBRARIES "${_vacuum_os2_pthread_implib}")
+
+		# Ship the runtime DLLs needed by static OpenSSL and its pthread
+		# import independently of which plugins are enabled.
+		foreach(_vacuum_openssl_runtime_dll crypto3.dll ssl3.dll pthr01.dll)
+			set(_vacuum_openssl_runtime_dll_path
+				"${_vacuum_openssl_lib_dir}/${_vacuum_openssl_runtime_dll}")
+			if (EXISTS "${_vacuum_openssl_runtime_dll_path}")
+				install(FILES "${_vacuum_openssl_runtime_dll_path}"
+					DESTINATION "${INSTALL_BINS}")
+			endif()
+		endforeach()
+	endif()
+endif (OS2)
+
 install(DIRECTORY "resources/menuicons"
 	DESTINATION "${INSTALL_RESOURCES}"
 	PATTERN ".svn" EXCLUDE)
