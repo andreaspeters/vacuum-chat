@@ -1,0 +1,18 @@
+<!-- WarpIN installation script for Vacuum Chat (OS/2). -->
+<WARPIN CODEPAGE=1208>
+<HEAD>
+<PCK INDEX=1
+     PACKAGEID="Andreas Peters\Vacuum Chat\@PROJECT_VERSION_MAJOR@\@PROJECT_VERSION_MINOR@\@PROJECT_VERSION_PATCH@"
+     TARGET="$(WARPIN_DEFAULTAPPSPATH)\Vacuum"
+     TITLE="Vacuum Chat @PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@"
+     SELECT
+     NODESELECT
+     CREATEOBJECT="WPProgram|Vacuum Chat|<WP_DESKTOP>|EXENAME=$(1)\vacuum.exe;OBJECTID=<VACUUMCHAT_EXE>"
+     >Vacuum Chat enthaelt den Client, alle Plugins sowie die benoetigten Qt-, OpenSSL- und kLIBC-Bibliotheken.</PCK>
+</HEAD>
+<BODY>
+<PAGE INDEX=1 TYPE=TEXT>
+<NEXTBUTTON TARGET=0>~Installieren</NEXTBUTTON>
+<TEXT>Vacuum Chat @PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@ wird in das ausgewaehlte Verzeichnis installiert und auf dem Desktop verknuepft.</TEXT>
+</PAGE>
+</BODY>

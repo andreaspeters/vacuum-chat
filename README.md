@@ -148,6 +148,26 @@ packages come from `QT_HOST_PREFIX`. A successful cross-build only produces
 OS/2 build artifacts; installation, transfer to an OS/2 system, and runtime
 verification are separate steps.
 
+### WarpIN installer for OS/2
+
+An OS/2 build also defines a `wpi` target. Build the application first, then
+create the WarpIN installer from inside the `/data/shell.nix` environment:
+
+```sh
+nix-shell /data/shell.nix --run 'cmake --build "$BUILD_DIR" --parallel 2 && cmake --build "$BUILD_DIR" --target wpi'
+```
+
+The result is `packages/vacuum-im-<version>-os2.wpi`. It contains the loader,
+all plugins, resources, the Qt 6 DLLs and plugins, OpenSSL, the pthreads
+import runtime, and the kLIBC/GCC runtime DLLs. A WarpIN installation
+therefore needs no separately installed Qt or compiler runtime. Translation
+catalogs are included only if the build actually produced `.qm` files. The
+SDK (headers and CMake files for plugin development) is deliberately excluded.
+The generator
+(`src/packages/make_wpi.py`) needs only Python's standard library; the install
+script template is `src/packages/vacuum.wis.in`. Use the cache variables
+`VACUUM_WPI_OUTPUT` and `VACUUM_WPI_STAGE` to change the output paths.
+
 ## Packaging under Linux
 
 On Linux, CPack can create a Debian package; when `bsdtar` and `zstd` are

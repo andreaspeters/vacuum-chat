@@ -143,6 +143,34 @@ add_custom_target(packages
 	COMMENT "Generate the configured package(s)"
 	VERBATIM)
 
+if (OS2)
+	# WarpIN (WPI) installer: stage a complete installation tree (including
+	# all runtime DLLs) and pack it with the dependency-free generator.
+	set(VACUUM_WPI_OUTPUT "${CMAKE_BINARY_DIR}/packages/vacuum-im-${VERSION}-os2.wpi"
+		CACHE FILEPATH "Output file of the OS/2 WarpIN installer")
+	set(VACUUM_WPI_STAGE "${CMAKE_BINARY_DIR}/wpi-stage"
+		CACHE PATH "Staging directory used to build the OS/2 WarpIN installer")
+	configure_file(
+		"${CMAKE_CURRENT_LIST_DIR}/vacuum.wis.in"
+		"${CMAKE_BINARY_DIR}/packages/vacuum.wis"
+		@ONLY)
+	add_custom_target(wpi
+		COMMAND "${CMAKE_COMMAND}" -E make_directory "${VACUUM_WPI_STAGE}"
+		COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_BINARY_DIR}"
+			--prefix "${VACUUM_WPI_STAGE}" --config Release
+		COMMAND "${VACUUM_PYTHON_EXECUTABLE}"
+			"${CMAKE_CURRENT_LIST_DIR}/make_wpi.py"
+			--output "${VACUUM_WPI_OUTPUT}"
+			--root "${VACUUM_WPI_STAGE}"
+			--script "${CMAKE_BINARY_DIR}/packages/vacuum.wis"
+			--version "${VERSION}"
+			--app-name "Vacuum Chat"
+			--exclude sdk
+		WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+		COMMENT "Building WarpIN installer ${VACUUM_WPI_OUTPUT}"
+		VERBATIM)
+endif (OS2)
+
 cpack_add_component_group(core
 	DISPLAY_NAME "Core components"
 	DESCRIPTION "Loader and utils library")

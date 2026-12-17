@@ -198,6 +198,37 @@ if (OS2)
 			endif()
 		endforeach()
 	endif()
+
+	# Qt and the kLIBC/GCC runtime stay dynamic even though the link uses
+	# import libraries.  Include them (plus the Qt plugins) so an installed
+	# Vacuum does not depend on a separately installed toolchain.
+	foreach(_vacuum_qt_dll IN ITEMS
+			Qt6Core.dll Qt6Gui.dll Qt6Wgt.dll Qt6Net.dll Qt6Xml.dll Qt6Sql.dll Qt6SP.dll)
+		set(_vacuum_qt_dll_path "${_vacuum_qt_prefix}/lib/${_vacuum_qt_dll}")
+		if (EXISTS "${_vacuum_qt_dll_path}")
+			install(FILES "${_vacuum_qt_dll_path}" DESTINATION "${INSTALL_BINS}")
+		endif()
+	endforeach()
+	foreach(_vacuum_qt_plugin_dir IN ITEMS platforms imageformats sqldrivers tls)
+		set(_vacuum_qt_plugin_src "${_vacuum_qt_prefix}/plugins/${_vacuum_qt_plugin_dir}")
+		if (IS_DIRECTORY "${_vacuum_qt_plugin_src}")
+			install(DIRECTORY "${_vacuum_qt_plugin_src}/"
+				DESTINATION "${INSTALL_BINS}/plugins/${_vacuum_qt_plugin_dir}"
+				FILES_MATCHING PATTERN "*.dll")
+		endif()
+	endforeach()
+	foreach(_vacuum_runtime_dll IN ITEMS
+			"${CMAKE_SYSROOT}/lib/gcc1.dll"
+			"${CMAKE_SYSROOT}/lib/stdc++6.dll"
+			"${CMAKE_SYSROOT}/lib/ssp0.dll"
+			"${CMAKE_SYSROOT}/lib/libcn0.dll"
+			"${CMAKE_SYSROOT}/lib/libcx0.dll"
+			"${_vacuum_qt_prefix}/lib/libcx0.dll"
+			"${_vacuum_qt_prefix}/lib/olm.dll")
+		if (EXISTS "${_vacuum_runtime_dll}")
+			install(FILES "${_vacuum_runtime_dll}" DESTINATION "${INSTALL_BINS}")
+		endif()
+	endforeach()
 endif (OS2)
 
 install(DIRECTORY "resources/menuicons"
