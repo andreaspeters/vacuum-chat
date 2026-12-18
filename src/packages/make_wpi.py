@@ -127,7 +127,7 @@ def write_wpi(output, root, script, version, app_name, exclude=()):
         # WarpIN reads the compressed script directly after the archive header.
         out.write(script_payload)
         pack_offset = out.tell()
-        out.write(PACK_HEADER.pack(PACKAGE_NUMBER, 0, 0, 0, 0, b"Vacuum\0"))
+        out.write(PACK_HEADER.pack(PACKAGE_NUMBER, 0, 0, 0, 0, b"Pck001\0"))
 
         first_file_offset = out.tell()
         orig_total = 0
@@ -167,7 +167,7 @@ def write_wpi(output, root, script, version, app_name, exclude=()):
                 first_file_offset,
                 orig_total,
                 comp_total,
-                b"Vacuum\0",
+                b"Pck001\0",
             )
         )
 
