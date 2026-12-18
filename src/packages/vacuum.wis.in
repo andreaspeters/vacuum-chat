@@ -6,6 +6,7 @@
       TARGET="?:\Vacuum"
       SELECT
       TITLE="Vacuum @PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@"
+      CREATEOBJECT="REPLACE WPProgram|Vacuum Chat|<WP_DESKTOP>|EXENAME=$(1)\vacuum.exe;PROGTYPE=PM;STARTUPDIR=$(1);ICONFILE=$(1)\vacuum.ico;OBJECTID=<VACUUM_CHAT_EXE>;"
       >Vacuum Chat with all plugins and runtime libraries.</PCK>
 </HEAD>
 <BODY>

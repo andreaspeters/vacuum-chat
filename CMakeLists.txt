@@ -229,6 +229,17 @@ if (OS2)
 			install(FILES "${_vacuum_runtime_dll}" DESTINATION "${INSTALL_BINS}")
 		endif()
 	endforeach()
+
+	# QSQLITE on OS/2 imports sqlite30.dll. Without it the Matrix database
+	# (including E2EE keys) cannot be opened, so make it a hard requirement.
+	set(VACUUM_OS2_SQLITE30_DLL
+		"${CMAKE_SOURCE_DIR}/src/packages/os2/sqlite30.dll"
+		CACHE FILEPATH "OS/2 SQLite runtime DLL required by the Qt SQL driver")
+	if (NOT EXISTS "${VACUUM_OS2_SQLITE30_DLL}")
+		message(FATAL_ERROR
+			"Missing required OS/2 SQLite runtime DLL: ${VACUUM_OS2_SQLITE30_DLL}. "
+			"Place sqlite30.dll in src/packages/os2/ or set VACUUM_OS2_SQLITE30_DLL.")
+	endif()
 endif (OS2)
 
 install(DIRECTORY "resources/menuicons"

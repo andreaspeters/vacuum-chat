@@ -1,5 +1,10 @@
 project(matrix)
 
+# On OS/2 an E2EE-less Matrix plugin is not acceptable for the WPI. On other
+# platforms libolm remains optional, as before.
+option(VACUUM_REQUIRE_MATRIX_E2EE
+	"Fail configuration if Matrix E2EE (libolm) is unavailable" ${OS2})
+
 set(PLUGIN_NAME "matrix")
 set(PLUGIN_DISPLAY_NAME "Matrix Client-Server")
 set(PLUGIN_DEPENDENCIES) # optional for CPack
@@ -10,11 +15,24 @@ if(PKG_CONFIG_FOUND)
 	pkg_check_modules(OLM QUIET olm)
 endif()
 if(NOT OLM_FOUND)
-	find_path(OLM_INCLUDE_DIR olm/olm.h HINTS ${OLM_ROOT} PATH_SUFFIXES include)
-	find_library(OLM_LIBRARY NAMES olm HINTS ${OLM_ROOT} PATH_SUFFIXES lib)
+	find_path(OLM_INCLUDE_DIR olm/olm.h
+		HINTS ${OLM_ROOT} "${OS2EMX_PREFIX}/include"
+		PATH_SUFFIXES include
+		NO_CMAKE_FIND_ROOT_PATH)
+	find_library(OLM_LIBRARY NAMES olm olm_dll
+		HINTS ${OLM_ROOT} "${OS2EMX_PREFIX}/lib"
+		PATH_SUFFIXES lib
+		NO_CMAKE_FIND_ROOT_PATH)
 	if(OLM_INCLUDE_DIR AND OLM_LIBRARY)
 		set(OLM_FOUND TRUE)
 	endif()
+endif()
+
+if(VACUUM_REQUIRE_MATRIX_E2EE AND NOT OLM_FOUND)
+	message(FATAL_ERROR
+		"Matrix E2EE is required (VACUUM_REQUIRE_MATRIX_E2EE=ON), but libolm was not found. "
+		"Install olm/olm.h and olm_dll.a under ${OS2EMX_PREFIX}/include and "
+		"${OS2EMX_PREFIX}/lib, or set OLM_ROOT, OLM_INCLUDE_DIR and OLM_LIBRARY.")
 endif()
 
 if(OLM_FOUND)
