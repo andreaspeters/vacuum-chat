@@ -111,9 +111,17 @@ endif()
 
 if (WIN32 OR OS2)
 	set_target_properties(${VACUUM_UTILS_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-	install(TARGETS ${VACUUM_UTILS_NAME}
-		RUNTIME DESTINATION "${INSTALL_LIBS}"
-		COMPONENT ${VACUUM_UTILS_NAME})
+	if (OS2)
+		# The OS/2 loader resolves vacuum.dll from the EXE directory; keep it
+		# next to vacuum.exe instead of in the lib subdirectory.
+		install(TARGETS ${VACUUM_UTILS_NAME}
+			RUNTIME DESTINATION "${INSTALL_BINS}"
+			COMPONENT ${VACUUM_UTILS_NAME})
+	else()
+		install(TARGETS ${VACUUM_UTILS_NAME}
+			RUNTIME DESTINATION "${INSTALL_LIBS}"
+			COMPONENT ${VACUUM_UTILS_NAME})
+	endif()
 endif (WIN32 OR OS2)
 
 if (UNIX AND NOT APPLE AND NOT OS2)

@@ -158,6 +158,12 @@ if (OS2)
 		COMMAND "${CMAKE_COMMAND}" -E make_directory "${VACUUM_WPI_STAGE}"
 		COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_BINARY_DIR}"
 			--prefix "${VACUUM_WPI_STAGE}" --config Release
+		COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+			"${CMAKE_BINARY_DIR}/src/utils/vacuum.dll"
+			"${VACUUM_WPI_STAGE}/vacuum.dll"
+		COMMAND "${VACUUM_PYTHON_EXECUTABLE}"
+			"${CMAKE_CURRENT_LIST_DIR}/prepare_wpi_stage.py"
+			"${VACUUM_WPI_STAGE}"
 		COMMAND "${VACUUM_PYTHON_EXECUTABLE}"
 			"${CMAKE_CURRENT_LIST_DIR}/make_wpi.py"
 			--output "${VACUUM_WPI_OUTPUT}"
