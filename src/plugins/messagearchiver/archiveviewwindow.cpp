@@ -1,9 +1,11 @@
 #include "archiveviewwindow.h"
 #include "protocolhistoryviewmodel.h"
+#include <interfaces/matriximagedisplaymetrics.h>
 #include <algorithm>
 
-#include <QCoreApplication>
-#include <QDebug>
+#include <QImage>
+#include <QTextDocument>
+#include <QUrl>
 
 #define QT_ESCAPE(A) (A).toHtmlEscaped()
 
@@ -386,11 +388,6 @@ void ArchiveViewWindow::resetLocalHistory()
 	// first day explicitly so a freshly opened archive never appears empty.
 	if (!groups.isEmpty())
 		showLocalHistoryForDate(groups.first().date);
-	if (QCoreApplication::arguments().contains(QStringLiteral("--debug")))
-		qDebug() << "[LocalHistory] resetLocalHistory" << groups.size() << "groups"
-			<< "model-rows" << FModel->rowCount()
-			<< "proxy-rows" << FProxyModel->rowCount()
-			<< "messages" << FFilteredLocalMessages.size();
 }
 
 void ArchiveViewWindow::showLocalHistoryForDate(const QDate &ADate)
@@ -414,6 +411,28 @@ void ArchiveViewWindow::showLocalHistoryForDate(const QDate &ADate)
 			"<tr><td colspan='2' style='padding-left:10px;white-space:pre-wrap;'>%4</td></tr></table>")
 			.arg(message.direction() == BasicMessage::Outgoing ? QStringLiteral("red") : QStringLiteral("blue"),
 				sender, time, body);
+		const QVariantMap metadata = message.metadata();
+		QImage image = metadata.value(QStringLiteral("decoded_image")).value<QImage>();
+		if (image.isNull()) {
+			const QString filePath = metadata.value(QStringLiteral("file_path")).toString();
+			if (!filePath.isEmpty())
+				image.load(filePath);
+		}
+		if (!image.isNull() && image.width() > 0) {
+			QString resourceUrl = metadata.value(QStringLiteral("image_resource_url")).toString();
+			if (resourceUrl.isEmpty())
+				resourceUrl = QStringLiteral("vacuum-local-history:") + message.messageId();
+			ui.tbrMessages->document()->addResource(QTextDocument::ImageResource,
+				QUrl(resourceUrl), image);
+			const int width = MATRIX_IMAGE_DISPLAY_WIDTH;
+			const int height = qMax(1, width * image.height() / image.width());
+			html += QStringLiteral("<p><img src='%1' width='%2' height='%3'></p>")
+				.arg(resourceUrl.toHtmlEscaped()).arg(width).arg(height);
+		} else {
+			const QString imageUrl = metadata.value(QStringLiteral("image_url")).toString();
+			if (!imageUrl.isEmpty())
+				html += QStringLiteral("<p>[image] %1</p>").arg(imageUrl.toHtmlEscaped());
+		}
 		++count;
 	}
 	ui.tbrMessages->setHtml(html);

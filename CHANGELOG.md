@@ -1,3 +1,7 @@
+## master
+
+- FIX:    [matrix] history viewer didn't show messages.
+
 ## v2.3.0
 
 - ADD:    [ui,matrix] Edit already send messages.

@@ -39,6 +39,7 @@
 
 #include <QCryptographicHash>
 #include <QStandardPaths>
+#include <QFileInfo>
 #include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
@@ -1745,16 +1746,30 @@ bool Matrix::requestLocalHistoryBackup(const ConversationId &conversationId,
 
 	const QPointer<QObject> context(callbackContext);
 	const QString roomId = conversationId;
+	const QString profileDirectory = FDatabaseProfileDirectory;
 	MatrixNetwork *network = FMatrixNetwork;
 	return QMetaObject::invokeMethod(network,
-		[context, network, roomId, callback]() {
+		[context, network, roomId, profileDirectory, callback]() {
 			ProtocolHistoryPage page;
 			QList<MatrixTextEvent> events;
 			page.success = network->loadOrCreateLocalHistoryBackup(roomId, events);
 			if (page.success) {
 				page.messages.reserve(events.size());
-				for (const MatrixTextEvent &event : events)
-					page.messages.append(event.toBasicMessage());
+				for (const MatrixTextEvent &event : events) {
+					BasicMessage message = event.toBasicMessage();
+					if (event.messageType == QStringLiteral("m.image")) {
+						QVariantMap metadata = message.metadata();
+						const QString imageUrl = metadata.value(QStringLiteral("url")).toString();
+						if (!imageUrl.isEmpty())
+							metadata.insert(QStringLiteral("image_url"), imageUrl);
+						const QString cachedPath = MatrixNetwork::cachedMediaPath(
+							event.metadata, profileDirectory);
+						if (!cachedPath.isEmpty() && QFileInfo::exists(cachedPath))
+							metadata.insert(QStringLiteral("file_path"), cachedPath);
+						message.setMetadata(metadata);
+					}
+					page.messages.append(message);
+				}
 			} else {
 				page.error = QStringLiteral("Local history backup is unavailable");
 			}

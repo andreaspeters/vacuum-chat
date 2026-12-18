@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -504,6 +505,69 @@ bool viewerShowsHistoryWhenNormalizationSaveFails()
     return check(queued, "Matrix accepts the local-backup request") &&
         check(callbackCalled && pageValid,
             "loaded history is shown even when the snapshot rewrite fails");
+}
+
+bool imageMetadataIsResolvedForViewer()
+{
+    QTemporaryDir profileDirectory;
+    QTemporaryDir archiveDirectory;
+    if (!check(profileDirectory.isValid() && archiveDirectory.isValid(),
+            "image metadata test directories are available"))
+        return false;
+
+    const QString serverUrl = QStringLiteral("https://matrix.example.org");
+    const QString userId = QStringLiteral("@alice:example.org");
+    const QString roomId = QStringLiteral("!image-room:example.org");
+    const QString mxcUrl = QStringLiteral("mxc://matrix.example.org/abc123");
+
+    MatrixTextEvent imageEvent = makeHistoryBackupTextEvent(userId, roomId,
+        QStringLiteral("a photo"));
+    imageEvent.eventId = QStringLiteral("$image-event:example.org");
+    imageEvent.messageType = QStringLiteral("m.image");
+    imageEvent.attachments = QStringList{mxcUrl};
+    imageEvent.metadata.insert(QStringLiteral("msgtype"), QStringLiteral("m.image"));
+    imageEvent.metadata.insert(QStringLiteral("url"), mxcUrl);
+
+    MatrixHistoryBackup backup(archiveDirectory.path(), serverUrl, userId);
+    if (!check(backup.appendMessageHistory(roomId, {imageEvent}), "image backup is written"))
+        return false;
+
+    const QString cachePath = MatrixNetwork::cachedMediaPath(
+        imageEvent.metadata, profileDirectory.path());
+    if (!check(!cachePath.isEmpty(), "image cache path is computed from backup metadata"))
+        return false;
+    QDir().mkpath(QFileInfo(cachePath).absolutePath());
+    QFile cacheFile(cachePath);
+    if (!check(cacheFile.open(QIODevice::WriteOnly), "synthetic cached image is created"))
+        return false;
+    cacheFile.write("cached image bytes");
+    cacheFile.close();
+
+    Matrix matrix;
+    MatrixNetwork *network = MatrixSyncBatchTestAccess::configureBackupRequest(
+        matrix, profileDirectory.path(), archiveDirectory.path(), serverUrl, userId);
+    MatrixNetworkTestAccess::configureSqlHistory(*network, profileDirectory.path(), serverUrl, userId);
+    QEventLoop loop;
+    bool callbackCalled = false;
+    bool pageValid = false;
+    const bool queued = matrix.requestLocalHistoryBackup(roomId, &loop,
+        [&](ProtocolHistoryPage page) {
+            callbackCalled = true;
+            pageValid = page.success && page.messages.size() == 1 &&
+                page.messages.first().metadata().value(QStringLiteral("image_url")).toString() == mxcUrl &&
+                page.messages.first().metadata().value(QStringLiteral("file_path")).toString() == cachePath &&
+                QFileInfo::exists(cachePath);
+            loop.quit();
+        });
+    if (queued) {
+        QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    MatrixSyncBatchTestAccess::clearBackupRequestNetwork(matrix);
+    delete network;
+    return check(queued, "Matrix accepts the image history request") &&
+        check(callbackCalled && pageValid,
+            "backup images expose image_url and a cached file_path to the viewer");
 }
 
 bool localHistoryBackupRequestReturnsBasicMessages()
@@ -1261,6 +1325,8 @@ int main(int argc, char **argv)
     if (!journalWithTornLineStillLoads())
         return 1;
     if (!viewerShowsHistoryWhenNormalizationSaveFails())
+        return 1;
+    if (!imageMetadataIsResolvedForViewer())
         return 1;
     if (!localHistoryBackupRequestReturnsBasicMessages())
         return 1;

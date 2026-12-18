@@ -146,6 +146,8 @@ public:
 	Q_INVOKABLE void setDatabaseWorker(QObject *worker);
 	bool loadOrCreateLocalHistoryBackup(const QString &roomId,
 		QList<MatrixTextEvent> &history);
+	static QString cachedMediaPath(const QVariantMap &metadata,
+		const QString &profileDirectory);
 	Q_INVOKABLE void setPresence(const QString &userId, const QString &presence,
 		const QString &statusMessage = QString());
 	Q_INVOKABLE void setTyping(const QString &roomId, bool typing);

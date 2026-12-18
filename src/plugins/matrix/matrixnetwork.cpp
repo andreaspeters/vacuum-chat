@@ -230,6 +230,24 @@ QString matrixMediaDownloadPath(const QUrl &mxc, MediaDownloadApiVersion version
 }
 }
 
+QString MatrixNetwork::cachedMediaPath(const QVariantMap &metadata,
+	const QString &profileDirectory)
+{
+	MatrixMediaDescriptor descriptor;
+	if (!parseMatrixMediaDescriptor(metadata, descriptor))
+		return QString();
+	const QString cacheDirectory = profileDirectory.isEmpty()
+		? QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
+			QStringLiteral("/matrix-media")
+		: profileDirectory + QStringLiteral("/media");
+	QByteArray cacheMaterial = descriptor.mxcUrl.toUtf8();
+	if (descriptor.encrypted)
+		cacheMaterial += descriptor.key + descriptor.iv + descriptor.sha256;
+	return cacheDirectory + QLatin1Char('/') +
+		QString::fromLatin1(QCryptographicHash::hash(cacheMaterial,
+			QCryptographicHash::Sha256).toHex()) + QStringLiteral(".bin");
+}
+
 MatrixNetwork::MatrixNetwork(QObject *parent)
 	: QObject(parent)
 	, FNetworkAccessManager(nullptr)
@@ -7175,7 +7193,6 @@ bool MatrixNetwork::loadOrCreateLocalHistoryBackup(const QString &roomId,
 	QList<MatrixTextEvent> &history)
 {
 	history.clear();
-	const bool debugEnabled = QCoreApplication::arguments().contains(QStringLiteral("--debug"));
 	if (roomId.isEmpty() || FHistoryBackupDirectory.isEmpty() ||
 		FNormalizedServerUrl.isEmpty() || FUserId.isEmpty())
 		return false;
@@ -7213,15 +7230,8 @@ bool MatrixNetwork::loadOrCreateLocalHistoryBackup(const QString &roomId,
 			mergeEvent(event);
 
 	const bool hasHistory = !merged.isEmpty();
-	const bool saved = hasHistory && backup.saveMessageHistory(roomId, merged);
-	if (debugEnabled)
-		qDebug() << "[MatrixHistory] view load" << roomId
-			<< backup.backupFilePath(roomId)
-			<< "backup" << existingBackup.size()
-			<< "cached" << (currentHistory == FMessageHistory.constEnd()
-				? 0 : currentHistory.value().size())
-			<< "merged" << merged.size()
-			<< "saved" << saved;
+	if (hasHistory)
+		backup.saveMessageHistory(roomId, merged);
 	if (!hasHistory)
 		return false;
 	history = std::move(merged);
