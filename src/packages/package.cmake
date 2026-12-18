@@ -146,8 +146,13 @@ add_custom_target(packages
 if (OS2)
 	# WarpIN (WPI) installer: stage a complete installation tree (including
 	# all runtime DLLs) and pack it with the dependency-free generator.
-	set(VACUUM_WPI_OUTPUT "${CMAKE_BINARY_DIR}/packages/vacuum-im-${VERSION}-os2.wpi"
-		CACHE FILEPATH "Output file of the OS/2 WarpIN installer")
+	# Keep only the directory configurable. The file name must be derived from
+	# VERSION on every configure: caching the full path freezes the old version
+	# when CMakeLists.txt is bumped.
+	set(VACUUM_WPI_OUTPUT_DIR "${CMAKE_BINARY_DIR}/packages"
+		CACHE PATH "Directory for the OS/2 WarpIN installer")
+	set(VACUUM_WPI_OUTPUT
+		"${VACUUM_WPI_OUTPUT_DIR}/vacuum-im-${VERSION}-os2.wpi")
 	set(VACUUM_WPI_STAGE "${CMAKE_BINARY_DIR}/wpi-stage"
 		CACHE PATH "Staging directory used to build the OS/2 WarpIN installer")
 	configure_file(

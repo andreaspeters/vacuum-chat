@@ -1,5 +1,6 @@
 #include <QLibrary>
 #include <QApplication>
+#include <QAccessible>
 #include <QDebug>
 
 #include <cstdio>
@@ -31,7 +32,10 @@ int main(int argc, char *argv[])
 	if (!isDebugMode(argc, argv))
 		qInstallMessageHandler(messageHandler);
 
+	qunsetenv("QT_LINUX_ACCESSIBILITY_ALWAYS_ON");
+
 	QApplication app(argc, argv);
+	QAccessible::setActive(false);
 	app.setQuitOnLastWindowClosed(false);
 	app.addLibraryPath(app.applicationDirPath());
 	QLibrary utils(app.applicationDirPath()+"/utils",&app);

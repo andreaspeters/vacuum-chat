@@ -162,6 +162,11 @@ private:
 	mutable QHash<QString, QMap<QSize,QImage> > FGrayAvatarImages;
 	mutable QSet<QString> FPendingAvatarImages;
 	mutable QSet<QString> FFailedAvatarImages;
+	// Missing avatar files are remembered for the current session so the UI
+	// does not re-check the filesystem and re-request them on every repaint.
+	mutable QSet<QString> FMissingAvatarFiles;
+	mutable QSet<QString> FRequestedAccountAvatars;
+	mutable QSet<QString> FRequestedRoomAvatars;
 };
 
 #endif // AVATARS_H

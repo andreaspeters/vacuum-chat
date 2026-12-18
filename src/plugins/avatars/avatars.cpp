@@ -343,10 +343,18 @@ QVariant Avatars::rosterData(const IRosterIndex *AIndex, int ARole) const
 					IProtocolRoster *roster = qobject_cast<IProtocolRoster *>(plugin->instance());
 					if (!roster || roster->streamId() != accountId)
 						continue;
-					if (AIndex->type() == RIT_STREAM_ROOT)
-						roster->loadAccountAvatar();
-					else if (!conversationId.isEmpty())
-						roster->loadRoomAvatar(conversationId);
+					if (AIndex->type() == RIT_STREAM_ROOT) {
+						if (!FRequestedAccountAvatars.contains(accountId)) {
+							FRequestedAccountAvatars.insert(accountId);
+							roster->loadAccountAvatar();
+						}
+					} else if (!conversationId.isEmpty()) {
+						const QString requestKey = accountId + QChar('\n') + conversationId;
+						if (!FRequestedRoomAvatars.contains(requestKey)) {
+							FRequestedRoomAvatars.insert(requestKey);
+							roster->loadRoomAvatar(conversationId);
+						}
+					}
 					break;
 				}
 		}
@@ -462,7 +470,12 @@ void Avatars::setCustomImageByKey(const QString &AKey, const QImage &AImage)
 
 bool Avatars::hasAvatar(const QString &AHash) const
 {
-	return !AHash.isEmpty() ? QFile::exists(avatarFileName(AHash)) : false;
+	if (AHash.isEmpty() || FMissingAvatarFiles.contains(AHash))
+		return false;
+	if (QFile::exists(avatarFileName(AHash)))
+		return true;
+	FMissingAvatarFiles.insert(AHash);
+	return false;
 }
 
 QString Avatars::avatarFileName(const QString &AHash) const
@@ -476,6 +489,7 @@ QString Avatars::saveAvatarData(const QByteArray &AData) const
 	{
 		QString hash = QCryptographicHash::hash(AData,QCryptographicHash::Sha1).toHex();
 		FFailedAvatarImages.remove(hash);
+		FMissingAvatarFiles.remove(hash);
 		if (!hasAvatar(hash))
 		{
 			if (saveToFile(avatarFileName(hash),AData))

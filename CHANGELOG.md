@@ -1,4 +1,4 @@
-## master
+## v2.3.0
 
 - ADD:    [ui,matrix] Edit already send messages.
 - ADD:    [matrix, ui] eventid to qframe message object therefore vacuum can find the message easier.
@@ -7,6 +7,8 @@
 - FIX:    [matrix] message reply bubble
 - FIX:    [matrix] join a matrix room by id.
 - ADD:    [meshcore] Show delivery and send-repeat status.
+- ADD:    [os2] support for xsystray and warpin package.
+- FIX:    [matrix,ui] optimize sqlite events to prevent slow ui.
 
 ## v2.2.0
 
