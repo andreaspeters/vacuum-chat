@@ -39,7 +39,7 @@ def main():
 
     for base, _dirs, files in os.walk(root):
         for name in files:
-            if name.lower().endswith(".lib"):
+            if name.lower().endswith(".lib") or name.lower() in ("tray-debug.log", "tray-debug.txt"):
                 os.remove(os.path.join(base, name))
                 removed += 1
 

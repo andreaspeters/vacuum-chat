@@ -1,4 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
+set(VERSION "2.3.0")
+project(vacuum-chat VERSION "${VERSION}" LANGUAGES C CXX)
 
 set(_vacuum_os2_cross_compile_default OFF)
 if (DEFINED ENV{OS2EMX_PREFIX} AND NOT "$ENV{OS2EMX_PREFIX}" STREQUAL "")
@@ -43,8 +45,6 @@ if (VACUUM_OS2_CROSS_COMPILE AND NOT CMAKE_BUILD_TYPE)
 	set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-set(VERSION "2.2.0")
-project(vacuum-chat VERSION "${VERSION}" LANGUAGES C CXX)
 add_compile_definitions(CLIENT_VERSION=\"${PROJECT_VERSION}\")
 
 set(VACUUM_PYTHON_EXECUTABLE "python3" CACHE STRING "Python interpreter used by the check target")
