@@ -168,6 +168,15 @@ The generator
 script template is `src/packages/vacuum.wis.in`. Use the cache variables
 `VACUUM_WPI_OUTPUT` and `VACUUM_WPI_STAGE` to change the output paths.
 
+### Emoji and UI fonts on OS/2
+
+A standalone WarpIN installer that installs both emoje font families into `C:\PSFONTS`
+for all Qt applications is available at:
+
+```
+https://github.com/OS2DLLS/os2-emoji-font-package.git
+```
+
 ## Packaging under Linux
 
 On Linux, CPack can create a Debian package; when `bsdtar` and `zstd` are
