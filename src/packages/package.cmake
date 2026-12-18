@@ -167,6 +167,9 @@ if (OS2)
 		COMMAND "${CMAKE_COMMAND}" -E copy_if_different
 			"${VACUUM_OS2_SQLITE30_DLL}"
 			"${VACUUM_WPI_STAGE}/sqlite30.dll"
+		COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+			"${CMAKE_SOURCE_DIR}/src/packages/os2/xsystray.dll"
+			"${VACUUM_WPI_STAGE}/xsystray.dll"
 		COMMAND "${VACUUM_PYTHON_EXECUTABLE}"
 			"${CMAKE_CURRENT_LIST_DIR}/prepare_wpi_stage.py"
 			"${VACUUM_WPI_STAGE}"
