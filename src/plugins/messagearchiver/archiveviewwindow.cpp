@@ -2,6 +2,9 @@
 #include "protocolhistoryviewmodel.h"
 #include <algorithm>
 
+#include <QCoreApplication>
+#include <QDebug>
+
 #define QT_ESCAPE(A) (A).toHtmlEscaped()
 
 #include <QLocale>
@@ -366,6 +369,11 @@ void ArchiveViewWindow::resetLocalHistory()
 		dayItem->setData(group.date.toString(Qt::ISODate), HDR_HEADER_SUBJECT);
 		monthItem->appendRow(dayItem);
 	}
+	FProxyModel->invalidate();
+	// A restored splitter state can collapse both panes; force usable sizes for
+	// a freshly opened local history window.
+	ui.sprSplitter->setSizes(QList<int>() << 300 << 600);
+	ui.trvHeaders->setRootIndex(QModelIndex());
 	ui.trvHeaders->expandAll();
 	setPageStatus(RequestFinished, tr("Local backup: %n message(s)", nullptr, FFilteredLocalMessages.size()));
 	if (FModel->rowCount() > 0)
@@ -374,6 +382,15 @@ void ArchiveViewWindow::resetLocalHistory()
 		if (FProxyModel->rowCount(firstMonth) > 0)
 			ui.trvHeaders->setCurrentIndex(FProxyModel->index(0, 0, firstMonth));
 	}
+	// The selection signal can arrive before the proxy is settled; render the
+	// first day explicitly so a freshly opened archive never appears empty.
+	if (!groups.isEmpty())
+		showLocalHistoryForDate(groups.first().date);
+	if (QCoreApplication::arguments().contains(QStringLiteral("--debug")))
+		qDebug() << "[LocalHistory] resetLocalHistory" << groups.size() << "groups"
+			<< "model-rows" << FModel->rowCount()
+			<< "proxy-rows" << FProxyModel->rowCount()
+			<< "messages" << FFilteredLocalMessages.size();
 }
 
 void ArchiveViewWindow::showLocalHistoryForDate(const QDate &ADate)

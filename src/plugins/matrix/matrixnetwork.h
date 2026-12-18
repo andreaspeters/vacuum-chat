@@ -17,6 +17,7 @@
 #include <QMap>
 #include <QSet>
 #include <QElapsedTimer>
+#include <QTimer>
 #include <QVariant>
 #include <atomic>
 #include <QtPlugin>
@@ -219,6 +220,7 @@ signals:
 	void messageReceived(const BasicMessage &message);  // Protocol-neutral message signal
 	void messageHistoryChanged(const QString &roomId, const QList<MatrixTextEvent> &events);
 	void historyBackupWriteFinished(const QString &roomId);
+	void historicalBackupFinished();
 	void presenceReceived(const ProtocolPresenceUpdate &update);  // Protocol-neutral presence signal
 	void typingChanged(const ProtocolTypingUpdate &update);  // Protocol-neutral typing signal
 	void receiptReceived(const MatrixReceipt &receipt);
@@ -314,6 +316,7 @@ private:
 	void flushHistoryBackupWrite(const QString &roomId);
 	void saveMessageHistory(const QString &roomId) const;
 	void saveSyncHistoryBackup(const QList<MatrixTextEvent> &events);
+	void checkHistoricalBackup();
 	void restorePersistedRooms(const QList<MatrixCachedRoom> &cachedRooms);
 	void emitRosterSnapshot(bool refreshVerificationStates = true);
 	void flushRosterSnapshot();
@@ -422,6 +425,8 @@ private:
 	bool FRosterSnapshotVerificationRefresh = false;
 	QSet<QString> FHistoryBackupWritesInFlight;
 	QMap<QString, QList<MatrixTextEvent>> FPendingHistoryBackupEvents;
+	QTimer *FHistoricalBackupTimer = nullptr;
+	bool FHistoricalBackupInFlight = false;
 	bool FUseHttp2 = false;
 	QMap<QString, QList<MatrixTextEvent>> FMessageHistory;
 	QSet<QString> FHistoryLoadedRooms;

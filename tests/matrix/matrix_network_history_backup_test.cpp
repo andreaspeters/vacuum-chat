@@ -5,6 +5,8 @@
 #include "protocolhistoryviewmodel.h"
 
 #include <QCoreApplication>
+#include <QDate>
+#include <QDir>
 #include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
@@ -96,6 +98,11 @@ public:
     static void setHistoryLoaded(MatrixNetwork &network, const QString &roomId)
     {
         network.FHistoryLoadedRooms.insert(roomId);
+    }
+
+    static void checkHistoricalBackup(MatrixNetwork &network)
+    {
+        network.checkHistoricalBackup();
     }
 
     static void configureInitialSync(MatrixNetwork &network, const QString &serverUrl,
@@ -282,6 +289,221 @@ bool requestDoesNotExportSqlHistory()
     databaseThread.wait();
     delete databaseWorker;
     return passed;
+}
+
+bool historicalDaysAreBackedUpOnce()
+{
+    QTemporaryDir profileDirectory;
+    QTemporaryDir archiveDirectory;
+    if (!check(profileDirectory.isValid() && archiveDirectory.isValid(),
+            "historical backup test directories are available"))
+        return false;
+
+    const QString serverUrl = QStringLiteral("https://matrix.example.org");
+    const QString userId = QStringLiteral("@alice:example.org");
+    const QString roomId = QStringLiteral("!history-room:example.org");
+    const QDateTime startOfToday(QDate::currentDate().startOfDay());
+    const qint64 olderTs = startOfToday.addDays(-2).addSecs(12 * 3600).toMSecsSinceEpoch();
+    const qint64 yesterdayTs = startOfToday.addDays(-1).addSecs(12 * 3600).toMSecsSinceEpoch();
+    const qint64 todayTs = startOfToday.addSecs(12 * 3600).toMSecsSinceEpoch();
+
+    MatrixDatabaseWorkerFixture dbFixture;
+    if (!dbFixture.open(profileDirectory.path(), serverUrl, userId))
+        return check(false, "historical export Matrix SQL cache opens for the synthetic account");
+
+    bool stored = false;
+    QMetaObject::invokeMethod(dbFixture.databaseWorker,
+        [worker = dbFixture.databaseWorker, &stored, &roomId, &userId,
+            olderTs, yesterdayTs, todayTs]() {
+            worker->execute([&](MatrixDatabase &database) {
+                QList<MatrixTimelineEvent> events;
+                const QList<qint64> timestamps{olderTs, yesterdayTs, todayTs};
+                int index = 0;
+                for (qint64 timestamp : timestamps) {
+                    MatrixTimelineEvent event;
+                    event.roomId = roomId;
+                    event.eventId = QStringLiteral("$historical-%1:example.org").arg(index++);
+                    event.eventType = QStringLiteral("m.room.message");
+                    event.sender = userId;
+                    event.originTs = timestamp;
+                    event.messageType = QStringLiteral("m.text");
+                    event.content = QStringLiteral("historical message %1").arg(index);
+                    events.append(event);
+                }
+                stored = database.appendTimelineEvents(roomId, events);
+            });
+        }, Qt::BlockingQueuedConnection);
+    if (!check(stored, "synthetic timeline events are stored for three days"))
+        return false;
+
+    MatrixNetwork network;
+    MatrixNetworkTestAccess::configureSqlHistory(network, profileDirectory.path(), serverUrl, userId);
+    network.setHistoryBackupDirectory(archiveDirectory.path());
+    MatrixNetworkTestAccess::setAccessToken(network, QStringLiteral("synthetic-token"));
+    network.setDatabaseWorker(dbFixture.databaseWorker);
+
+    const auto runJob = [&network]() {
+        QEventLoop loop;
+        bool finished = false;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&network, &MatrixNetwork::historicalBackupFinished, &loop,
+            [&]() { finished = true; loop.quit(); });
+        QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timeout.start(5000);
+        MatrixNetworkTestAccess::checkHistoricalBackup(network);
+        if (!finished)
+            loop.exec();
+        return finished;
+    };
+
+    const bool firstRun = runJob();
+    MatrixHistoryBackup backup(archiveDirectory.path(), serverUrl, userId);
+    QList<MatrixTextEvent> history;
+    const bool loaded = backup.loadMessageHistory(roomId, history);
+    QSet<QString> eventIds;
+    for (const MatrixTextEvent &event : history)
+        eventIds.insert(event.eventId);
+    const QString journalPath = backup.backupFilePath(roomId) + QStringLiteral(".jsonl");
+    QFile journal(journalPath);
+    const bool journalOpened = journal.open(QIODevice::ReadOnly);
+    const QByteArray firstJournal = journal.readAll();
+    journal.close();
+    const int markerCount =
+        QDir(backup.backupFilePath(roomId) + QStringLiteral(".done")).entryList(QDir::Files).size();
+
+    bool passed = check(firstRun, "the historical backup scan finishes") &&
+        check(loaded && eventIds.contains(QStringLiteral("$historical-0:example.org")) &&
+            eventIds.contains(QStringLiteral("$historical-1:example.org")) &&
+            !eventIds.contains(QStringLiteral("$historical-2:example.org")),
+            "yesterday and older events are in the backup, today's events are not") &&
+        check(markerCount == 2, "one marker file exists per backed-up day");
+
+    const bool secondRun = runJob();
+    QFile journalAgain(journalPath);
+    const bool reopened = journalAgain.open(QIODevice::ReadOnly);
+    const QByteArray secondJournal = journalAgain.readAll();
+    journalAgain.close();
+    passed = passed && check(secondRun, "the second historical backup scan finishes") &&
+        check(reopened && secondJournal == firstJournal,
+            "a second run does not append already-backed-up days again");
+
+    network.shutdown();
+    return passed;
+}
+
+bool newerJournalIsReadInsteadOfStaleSnapshot()
+{
+    QTemporaryDir archiveDirectory;
+    if (!check(archiveDirectory.isValid(), "journal/snapshot test archive is available"))
+        return false;
+
+    const QString serverUrl = QStringLiteral("https://matrix.example.org");
+    const QString userId = QStringLiteral("@alice:example.org");
+    const QString roomId = QStringLiteral("!journal-room:example.org");
+    MatrixHistoryBackup backup(archiveDirectory.path(), serverUrl, userId);
+
+    MatrixTextEvent snapshotEvent = makeHistoryBackupTextEvent(userId, roomId,
+        QStringLiteral("event from snapshot"));
+    snapshotEvent.eventId = QStringLiteral("$snapshot-event:example.org");
+    MatrixTextEvent journalEvent = makeHistoryBackupTextEvent(userId, roomId,
+        QStringLiteral("event appended later"));
+    journalEvent.eventId = QStringLiteral("$journal-event:example.org");
+    journalEvent.timestamp = QStringLiteral("1700000000001");
+
+    if (!check(backup.saveMessageHistory(roomId, {snapshotEvent}),
+            "snapshot backup is written") ||
+        !check(backup.appendMessageHistory(roomId, {journalEvent}),
+            "journal backup is appended after the snapshot"))
+        return false;
+
+    QList<MatrixTextEvent> history;
+    const bool loaded = backup.loadMessageHistory(roomId, history);
+    QSet<QString> eventIds;
+    for (const MatrixTextEvent &event : history)
+        eventIds.insert(event.eventId);
+    return check(loaded && eventIds.contains(snapshotEvent.eventId) &&
+            eventIds.contains(journalEvent.eventId),
+        "the newer journal is read together with the older snapshot");
+}
+
+bool journalWithTornLineStillLoads()
+{
+    QTemporaryDir archiveDirectory;
+    if (!check(archiveDirectory.isValid(), "torn journal test archive is available"))
+        return false;
+
+    const QString serverUrl = QStringLiteral("https://matrix.example.org");
+    const QString userId = QStringLiteral("@alice:example.org");
+    const QString roomId = QStringLiteral("!torn-room:example.org");
+    MatrixHistoryBackup backup(archiveDirectory.path(), serverUrl, userId);
+
+    MatrixTextEvent event = makeHistoryBackupTextEvent(userId, roomId, QStringLiteral("valid event"));
+    event.eventId = QStringLiteral("$valid-event:example.org");
+    if (!check(backup.appendMessageHistory(roomId, {event}), "journal backup is written"))
+        return false;
+
+    QFile journal(backup.backupFilePath(roomId) + QStringLiteral(".jsonl"));
+    if (!check(journal.open(QIODevice::WriteOnly | QIODevice::Append),
+            "journal is open for the synthetic torn write"))
+        return false;
+    journal.write("{\"event_id\":\"$torn\"");
+    journal.close();
+
+    QList<MatrixTextEvent> history;
+    const bool loaded = backup.loadMessageHistory(roomId, history);
+    return check(loaded && history.size() == 1 &&
+            history.first().eventId == event.eventId,
+        "a torn trailing journal line does not hide the rest of the history");
+}
+
+bool viewerShowsHistoryWhenNormalizationSaveFails()
+{
+    QTemporaryDir profileDirectory;
+    QTemporaryDir archiveDirectory;
+    if (!check(profileDirectory.isValid() && archiveDirectory.isValid(),
+            "save-failure test directories are available"))
+        return false;
+
+    const QString serverUrl = QStringLiteral("https://matrix.example.org");
+    const QString userId = QStringLiteral("@alice:example.org");
+    const QString roomId = QStringLiteral("!save-failure:example.org");
+    MatrixTextEvent event = makeHistoryBackupTextEvent(userId, roomId,
+        QStringLiteral("event in a valid backup"));
+    event.eventId = QStringLiteral("$save-failure-event:example.org");
+
+    MatrixHistoryBackup backup(archiveDirectory.path(), serverUrl, userId);
+    if (!check(backup.appendMessageHistory(roomId, {event}), "journal backup is written"))
+        return false;
+    // A directory at the .old target makes the snapshot normalization's
+    // journal rename fail, but must not hide the already loaded history.
+    if (!check(QDir().mkpath(backup.backupFilePath(roomId) + QStringLiteral(".jsonl.old")),
+            "blocking .old target is created"))
+        return false;
+
+    Matrix matrix;
+    MatrixNetwork *network = MatrixSyncBatchTestAccess::configureBackupRequest(
+        matrix, profileDirectory.path(), archiveDirectory.path(), serverUrl, userId);
+    MatrixNetworkTestAccess::configureSqlHistory(*network, profileDirectory.path(), serverUrl, userId);
+    QEventLoop loop;
+    bool callbackCalled = false;
+    bool pageValid = false;
+    const bool queued = matrix.requestLocalHistoryBackup(roomId, &loop,
+        [&](ProtocolHistoryPage page) {
+            callbackCalled = true;
+            pageValid = page.success && page.messages.size() == 1 &&
+                page.messages.first().messageId() == event.eventId;
+            loop.quit();
+        });
+    if (queued) {
+        QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    MatrixSyncBatchTestAccess::clearBackupRequestNetwork(matrix);
+    delete network;
+    return check(queued, "Matrix accepts the local-backup request") &&
+        check(callbackCalled && pageValid,
+            "loaded history is shown even when the snapshot rewrite fails");
 }
 
 bool localHistoryBackupRequestReturnsBasicMessages()
@@ -507,10 +729,28 @@ bool outgoingLocalEchoWritesBackupBeforeSync()
     MatrixNetworkTestAccess::configureJoinedRoom(network, roomId);
     network.sendTextMessage(roomId, QStringLiteral("outgoing local echo"), txnId);
 
+    QEventLoop backupLoop;
+    bool backupWritten = false;
+    QObject::connect(&network, &MatrixNetwork::historyBackupWriteFinished, &backupLoop,
+        [&](const QString &writtenRoomId) {
+            if (writtenRoomId == roomId) {
+                backupWritten = true;
+                backupLoop.quit();
+            }
+        });
+    QTimer backupTimeout;
+    backupTimeout.setSingleShot(true);
+    QObject::connect(&backupTimeout, &QTimer::timeout, &backupLoop, &QEventLoop::quit);
+    backupTimeout.start(5000);
+    if (!backupWritten)
+        backupLoop.exec();
+    network.shutdown();
+
     MatrixHistoryBackup backup(archiveDirectory.path(), serverUrl, userId);
     QList<MatrixTextEvent> savedMessages;
     const bool incrementalBackupLoaded = backup.loadMessageHistory(roomId, savedMessages);
-    const bool passed = check(incrementalBackupLoaded && savedMessages.size() == 1 &&
+    const bool passed = check(backupWritten, "the outgoing echo backup write completes") &&
+        check(incrementalBackupLoaded && savedMessages.size() == 1 &&
         savedMessages.first().eventId == txnId &&
         savedMessages.first().content == QStringLiteral("outgoing local echo"),
         "the outgoing local echo reaches the JSON backup before a later /sync echo");
@@ -1013,6 +1253,14 @@ int main(int argc, char **argv)
     if (qEnvironmentVariableIsSet("MATRIX_SYNC_FIXTURE_PATH"))
         return liveSyncFixtureWritesJsonBackup() ? 0 : 1;
     if (!requestDoesNotExportSqlHistory())
+        return 1;
+    if (!historicalDaysAreBackedUpOnce())
+        return 1;
+    if (!newerJournalIsReadInsteadOfStaleSnapshot())
+        return 1;
+    if (!journalWithTornLineStillLoads())
+        return 1;
+    if (!viewerShowsHistoryWhenNormalizationSaveFails())
         return 1;
     if (!localHistoryBackupRequestReturnsBasicMessages())
         return 1;

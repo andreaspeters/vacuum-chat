@@ -20,6 +20,9 @@ public:
     bool loadMessageHistory(const QString &roomId,
         QList<MatrixTextEvent> &history) const;
     QString backupFilePath(const QString &roomId) const;
+    QString dayMarkerPath(const QString &roomId, const QString &dayKey) const;
+    bool isDayBackedUp(const QString &roomId, const QString &dayKey) const;
+    bool markDayBackedUp(const QString &roomId, const QString &dayKey) const;
 
 private:
     QString hashString(const QString &value) const;

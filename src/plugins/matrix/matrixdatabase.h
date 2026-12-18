@@ -264,6 +264,8 @@ public:
     // Event deduplication and ordering
     bool hasEvent(const QString &roomId, const QString &eventId) const;
     QList<MatrixTimelineEvent> getEvents(const QString &roomId, int limit = 0) const;
+    QList<MatrixTimelineEvent> roomTimelineEvents(const QString &roomId,
+        qint64 beforeOriginTs = 0) const;
     bool loadTimelineEvent(const QString &roomId, const QString &eventId,
                            MatrixTimelineEvent &event) const;
     QList<MatrixTimelineEvent> eventsForSender(const QString &roomId,

@@ -1,5 +1,7 @@
 #include "protocolhistoryviewmodel.h"
 
+#include <QCoreApplication>
+#include <QDebug>
 #include <QMap>
 #include <algorithm>
 
@@ -34,6 +36,11 @@ QList<ProtocolHistoryDayGroup> groupByDay(const QList<BasicMessage> &messages,
         group.messages = it.value();
         result.append(group);
     }
+    if (QCoreApplication::arguments().contains(QStringLiteral("--debug")))
+        qDebug() << "[LocalHistory] groupByDay" << messages.size() << "messages"
+            << result.size() << "groups" << "for" << conversationId
+            << "first-id" << (messages.isEmpty() ? QString() : messages.first().conversationId())
+            << "first-valid" << (messages.isEmpty() ? false : messages.first().timestamp().isValid());
     return result;
 }
 }

@@ -2,6 +2,7 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDateTime>
 #include <QFile>
 #include <QFileDevice>
 #include <QFileInfo>
@@ -132,72 +133,92 @@ bool loadHistoryFilesUnlocked(const QString &snapshotPath, const QString &journa
     QList<MatrixTextEvent> &history)
 {
     history.clear();
-    const QFileInfo snapshotInfo(snapshotPath);
-    const QFileInfo journalInfo(journalPath);
-    const QFileInfo backupJournalInfo(backupJournalPath);
-    const bool journalIsCurrent = journalInfo.exists() &&
-        (!snapshotInfo.exists() || journalInfo.lastModified() >= snapshotInfo.lastModified());
-    const bool snapshotIsCurrent = snapshotInfo.exists() &&
-        (!backupJournalInfo.exists() || snapshotInfo.lastModified() >= backupJournalInfo.lastModified());
+    struct BackupSource
+    {
+        QString path;
+        QDateTime modified;
+        bool snapshot;
+    };
+    QList<BackupSource> sources;
+    // Insertion order breaks mtime ties: prefer the live journal over an
+    // equally new snapshot, and the snapshot over an equally new .old journal.
+    const auto addSource = [&sources](const QString &path, bool snapshot) {
+        const QFileInfo info(path);
+        if (info.exists())
+            sources.append({path, info.lastModified(), snapshot});
+    };
+    addSource(journalPath, false);
+    addSource(snapshotPath, true);
+    addSource(backupJournalPath, false);
+    std::stable_sort(sources.begin(), sources.end(),
+        [](const BackupSource &left, const BackupSource &right) {
+            return left.modified > right.modified;
+        });
 
-    QSet<QString> seenEventIds;
-    if (snapshotIsCurrent) {
-        QFile snapshot(snapshotPath);
-        if (!snapshot.open(QIODevice::ReadOnly))
-            return false;
-        const QJsonDocument document = QJsonDocument::fromJson(snapshot.readAll());
-        if (!document.isObject())
-            return false;
-        const QJsonObject root = document.object();
-        if (root.value(QStringLiteral("format_version")).toInt() != 1 ||
-            root.value(QStringLiteral("room_id")).toString() != roomId ||
-            !root.value(QStringLiteral("events")).isArray())
-            return false;
-        for (const QJsonValue &value : root.value(QStringLiteral("events")).toArray()) {
-            if (!value.isObject())
+    for (const BackupSource &source : sources) {
+        QList<MatrixTextEvent> parsed;
+        QSet<QString> seenEventIds;
+
+        if (source.snapshot) {
+            QFile file(source.path);
+            if (!file.open(QIODevice::ReadOnly))
                 continue;
-            MatrixTextEvent event;
-            if (eventFromJson(value.toObject(), roomId, event) && !seenEventIds.contains(event.eventId)) {
-                seenEventIds.insert(event.eventId);
-                history.append(event);
+            const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+            if (!document.isObject())
+                continue;
+            const QJsonObject root = document.object();
+            if (root.value(QStringLiteral("format_version")).toInt() != 1 ||
+                root.value(QStringLiteral("room_id")).toString() != roomId ||
+                !root.value(QStringLiteral("events")).isArray())
+                continue;
+            for (const QJsonValue &value : root.value(QStringLiteral("events")).toArray()) {
+                if (!value.isObject())
+                    continue;
+                MatrixTextEvent event;
+                if (eventFromJson(value.toObject(), roomId, event) && !seenEventIds.contains(event.eventId)) {
+                    seenEventIds.insert(event.eventId);
+                    parsed.append(event);
+                }
             }
+        } else {
+            QFile file(source.path);
+            if (!file.open(QIODevice::ReadOnly))
+                continue;
+            bool headerRead = false;
+            while (!file.atEnd()) {
+                const QByteArray line = file.readLine().trimmed();
+                if (line.isEmpty())
+                    continue;
+                QJsonParseError parseError;
+                const QJsonDocument record = QJsonDocument::fromJson(line, &parseError);
+                if (parseError.error != QJsonParseError::NoError || !record.isObject()) {
+                    // A torn line (e.g. after a crash) must not make the
+                    // complete room history unreadable.
+                    continue;
+                }
+                const QJsonObject object = record.object();
+                if (!headerRead) {
+                    if (object.value(QStringLiteral("format_version")).toInt() != 2 ||
+                        object.value(QStringLiteral("room_id")).toString() != roomId ||
+                        object.value(QStringLiteral("format")).toString() != QStringLiteral("append-jsonl"))
+                        break;
+                    headerRead = true;
+                    continue;
+                }
+                MatrixTextEvent event;
+                if (eventFromJson(object, roomId, event) && !seenEventIds.contains(event.eventId)) {
+                    seenEventIds.insert(event.eventId);
+                    parsed.append(event);
+                }
+            }
+            if (!headerRead)
+                continue;
         }
-        std::stable_sort(history.begin(), history.end(), chronologicalLess);
+        std::stable_sort(parsed.begin(), parsed.end(), chronologicalLess);
+        history = std::move(parsed);
         return true;
     }
-
-    const QString readJournalPath = journalIsCurrent ? journalPath : backupJournalPath;
-    QFile journal(readJournalPath);
-    if (!journal.open(QIODevice::ReadOnly))
-        return false;
-    bool headerRead = false;
-    while (!journal.atEnd()) {
-        const QByteArray line = journal.readLine().trimmed();
-        if (line.isEmpty())
-            continue;
-        QJsonParseError parseError;
-        const QJsonDocument record = QJsonDocument::fromJson(line, &parseError);
-        if (parseError.error != QJsonParseError::NoError || !record.isObject())
-            return false;
-        const QJsonObject object = record.object();
-        if (!headerRead) {
-            if (object.value(QStringLiteral("format_version")).toInt() != 2 ||
-                object.value(QStringLiteral("room_id")).toString() != roomId ||
-                object.value(QStringLiteral("format")).toString() != QStringLiteral("append-jsonl"))
-                return false;
-            headerRead = true;
-            continue;
-        }
-        MatrixTextEvent event;
-        if (eventFromJson(object, roomId, event) && !seenEventIds.contains(event.eventId)) {
-            seenEventIds.insert(event.eventId);
-            history.append(event);
-        }
-    }
-    if (!headerRead)
-        return false;
-    std::stable_sort(history.begin(), history.end(), chronologicalLess);
-    return true;
+    return false;
 }
 }
 
@@ -240,6 +261,8 @@ bool MatrixHistoryBackup::saveMessageHistory(const QString &roomId,
     combined.append(existing);
     const QList<MatrixTextEvent> sorted = uniqueSortedEvents(roomId, combined);
     if (!writeSnapshot(snapshotPath, roomId, sorted))
+        return false;
+    if (QFileInfo::exists(journalBackupPath) && !QFile::remove(journalBackupPath))
         return false;
     if (QFileInfo::exists(journalPath) &&
         !QFile::rename(journalPath, journalBackupPath))
@@ -367,4 +390,33 @@ QString MatrixHistoryBackup::hashString(const QString &value) const
 {
     return QString::fromLatin1(QCryptographicHash::hash(value.toUtf8(),
         QCryptographicHash::Sha256).toHex());
+}
+
+QString MatrixHistoryBackup::dayMarkerPath(const QString &roomId, const QString &dayKey) const
+{
+    const QString snapshotPath = backupFilePath(roomId);
+    if (snapshotPath.isEmpty() || dayKey.isEmpty())
+        return QString();
+    return QDir(snapshotPath + QStringLiteral(".done"))
+        .filePath(hashString(dayKey) + QStringLiteral(".marker"));
+}
+
+bool MatrixHistoryBackup::isDayBackedUp(const QString &roomId, const QString &dayKey) const
+{
+    const QString markerPath = dayMarkerPath(roomId, dayKey);
+    return !markerPath.isEmpty() && QFileInfo::exists(markerPath);
+}
+
+bool MatrixHistoryBackup::markDayBackedUp(const QString &roomId, const QString &dayKey) const
+{
+    const QString markerPath = dayMarkerPath(roomId, dayKey);
+    if (markerPath.isEmpty())
+        return false;
+    const QFileInfo fileInfo(markerPath);
+    if (!fileInfo.dir().mkpath(QStringLiteral(".")))
+        return false;
+    QSaveFile file(markerPath);
+    if (!file.open(QIODevice::WriteOnly))
+        return false;
+    return file.commit();
 }

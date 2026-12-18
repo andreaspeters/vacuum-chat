@@ -1,6 +1,7 @@
 #include "matrixnetwork.h"
 #include "matrixeventcontentmetadata.h"
 #include "matrixhistorybackup.h"
+#include "matrixhistorybackuppolicy.h"
 #include "matrixdatabaseworker.h"
 #include "matrixssss.h"
 #include "matrixroommemberpolicy.h"
@@ -65,6 +66,31 @@ bool matrixNetworkTextEventLess(const MatrixTextEvent &left, const MatrixTextEve
 	const qint64 leftTs = left.timestamp.toLongLong();
 	const qint64 rightTs = right.timestamp.toLongLong();
 	return leftTs == rightTs ? left.eventId < right.eventId : leftTs < rightTs;
+}
+
+bool matrixNetworkHistoricalEventAllowed(const MatrixTimelineEvent &stored)
+{
+	return !stored.eventId.isEmpty() && !stored.roomId.isEmpty() &&
+		(stored.eventType != QStringLiteral("m.room.encrypted") ||
+		 stored.metadata.value(QStringLiteral("decryption_status")).toString() ==
+			QStringLiteral("decrypted"));
+}
+
+MatrixTextEvent matrixTextEventFromTimeline(const MatrixTimelineEvent &stored)
+{
+	MatrixTextEvent event;
+	event.roomId = stored.roomId;
+	event.eventId = stored.eventId;
+	event.userId = stored.sender;
+	event.content = stored.content;
+	event.timestamp = QString::number(stored.originTs);
+	event.eventType = stored.eventType;
+	event.messageType = stored.messageType;
+	event.attachments = stored.attachments;
+	for (auto it = stored.metadata.constBegin(); it != stored.metadata.constEnd(); ++it)
+		event.metadata.insert(it.key(), it.value());
+	event.metadata.insert(QStringLiteral("historical"), true);
+	return event;
 }
 
 QString percentEncodedPathSegment(const QString &pathSegment)
@@ -214,6 +240,11 @@ MatrixNetwork::MatrixNetwork(QObject *parent)
 {
 	qRegisterMetaType<MatrixPublicRooms::Result>();
 	FNetworkAccessManager = new QNetworkAccessManager(this);
+	FHistoricalBackupTimer = new QTimer(this);
+	FHistoricalBackupTimer->setInterval(60 * 60 * 1000);
+	FHistoricalBackupTimer->setTimerType(Qt::VeryCoarseTimer);
+	connect(FHistoricalBackupTimer, &QTimer::timeout,
+		this, &MatrixNetwork::checkHistoricalBackup);
 	connect(FNetworkAccessManager, &QNetworkAccessManager::finished,
 		this, &MatrixNetwork::onReplyFinished);
 	connect(this, &MatrixNetwork::oneTimeKeyReceived, this,
@@ -1144,6 +1175,7 @@ void MatrixNetwork::loginWithAccessTokenForSession(const QString &userId, const 
 
 	emit loginSuccess(FUserId, FAccesToken, FDeviceId);
 	emit loginSuccessForSession(FUserId, FAccesToken, FDeviceId, sessionGeneration);
+	FHistoricalBackupTimer->start();
 	queryOwnDevices();
 	sync();
 }
@@ -1152,6 +1184,8 @@ void MatrixNetwork::logout()
 {
 	// Clear access token and sync state
 	FActiveLoginGeneration = 0;
+	if (FHistoricalBackupTimer)
+		FHistoricalBackupTimer->stop();
 	if (!FAccesToken.isEmpty() && !FUserId.isEmpty())
 		setPresence(FUserId, QStringLiteral("offline"));
 	if (!FAccesToken.isEmpty() && FNetworkAccessManager) {
@@ -1226,6 +1260,8 @@ void MatrixNetwork::shutdown()
 	FSendInFlight = false;
 	FKeysUploadInFlight = false;
 	FActiveLoginGeneration = 0;
+	if (FHistoricalBackupTimer)
+		FHistoricalBackupTimer->stop();
 	setRequestType(RequestNone);
 }
 
@@ -6128,6 +6164,10 @@ void MatrixNetwork::onSyncFinished(QNetworkReply *reply)
 	FInitialSyncComplete = true;
 	if (wasInitialSync) {
 		emit initialSyncCompleted();
+		// Run the historical-backup scan once after startup when the local
+		// cache is complete; the hourly timer repeats it while logged in.
+		QMetaObject::invokeMethod(this, [this]() { checkHistoricalBackup(); },
+			Qt::QueuedConnection);
 	}
 	if (!wasInitialSync)
 		emitRosterSnapshot();
@@ -7074,10 +7114,68 @@ void MatrixNetwork::completeHistoryBackupWrite(const QString &roomId)
 	emit historyBackupWriteFinished(roomId);
 }
 
+void MatrixNetwork::checkHistoricalBackup()
+{
+	if (FHistoricalBackupInFlight || FAccesToken.isEmpty() ||
+		FHistoryBackupDirectory.isEmpty() || FNormalizedServerUrl.isEmpty() ||
+		FUserId.isEmpty() || !FDatabaseWorker) {
+		emit historicalBackupFinished();
+		return;
+	}
+	FHistoricalBackupInFlight = true;
+
+	// Only the background job reads SQLite. The View History viewer keeps
+	// using the JSON backup exclusively, so opening it stays cheap.
+	const qint64 cutoff = MatrixHistoryBackupPolicy::startOfTodayMs(
+		QDateTime::currentMSecsSinceEpoch());
+	QStringList roomIds;
+	QMap<QString, QMap<QString, QList<MatrixTextEvent>>> eventsByRoomDay;
+	runDatabase([&](MatrixDatabase &database) {
+		roomIds = database.roomIds();
+		for (const QString &roomId : roomIds) {
+			for (const MatrixTimelineEvent &stored : database.roomTimelineEvents(roomId, cutoff)) {
+				if (stored.roomId != roomId || !matrixNetworkHistoricalEventAllowed(stored))
+					continue;
+				eventsByRoomDay[roomId][MatrixHistoryBackupPolicy::dayKey(stored.originTs)]
+					.append(matrixTextEventFromTimeline(stored));
+			}
+		}
+	});
+
+	const MatrixHistoryBackup backup(FHistoryBackupDirectory, FNormalizedServerUrl, FUserId);
+	for (auto roomIt = eventsByRoomDay.constBegin(); roomIt != eventsByRoomDay.constEnd(); ++roomIt) {
+		const QString &roomId = roomIt.key();
+		QList<MatrixTextEvent> existingHistory;
+		QSet<QString> knownEventIds;
+		if (backup.loadMessageHistory(roomId, existingHistory))
+			for (const MatrixTextEvent &event : existingHistory)
+				knownEventIds.insert(event.eventId);
+
+		const QMap<QString, QList<MatrixTextEvent>> &days = roomIt.value();
+		for (auto dayIt = days.constBegin(); dayIt != days.constEnd(); ++dayIt) {
+			if (backup.isDayBackedUp(roomId, dayIt.key()))
+				continue;
+			QList<MatrixTextEvent> newEvents;
+			for (const MatrixTextEvent &event : dayIt.value())
+				if (!knownEventIds.contains(event.eventId))
+					newEvents.append(event);
+			// The marker is written only after a successful append; a crash
+			// in between can re-export the day without duplicating events.
+			if (!newEvents.isEmpty() && !backup.appendMessageHistory(roomId, newEvents))
+				continue;
+			backup.markDayBackedUp(roomId, dayIt.key());
+		}
+	}
+
+	FHistoricalBackupInFlight = false;
+	emit historicalBackupFinished();
+}
+
 bool MatrixNetwork::loadOrCreateLocalHistoryBackup(const QString &roomId,
 	QList<MatrixTextEvent> &history)
 {
 	history.clear();
+	const bool debugEnabled = QCoreApplication::arguments().contains(QStringLiteral("--debug"));
 	if (roomId.isEmpty() || FHistoryBackupDirectory.isEmpty() ||
 		FNormalizedServerUrl.isEmpty() || FUserId.isEmpty())
 		return false;
@@ -7114,7 +7212,17 @@ bool MatrixNetwork::loadOrCreateLocalHistoryBackup(const QString &roomId,
 		for (const MatrixTextEvent &event : currentHistory.value())
 			mergeEvent(event);
 
-	if (merged.isEmpty() || !backup.saveMessageHistory(roomId, merged))
+	const bool hasHistory = !merged.isEmpty();
+	const bool saved = hasHistory && backup.saveMessageHistory(roomId, merged);
+	if (debugEnabled)
+		qDebug() << "[MatrixHistory] view load" << roomId
+			<< backup.backupFilePath(roomId)
+			<< "backup" << existingBackup.size()
+			<< "cached" << (currentHistory == FMessageHistory.constEnd()
+				? 0 : currentHistory.value().size())
+			<< "merged" << merged.size()
+			<< "saved" << saved;
+	if (!hasHistory)
 		return false;
 	history = std::move(merged);
 	return true;

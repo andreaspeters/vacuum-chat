@@ -1072,6 +1072,28 @@ QList<MatrixTimelineEvent> MatrixDatabase::getEvents(const QString &roomId, int 
     return page.events;
 }
 
+QList<MatrixTimelineEvent> MatrixDatabase::roomTimelineEvents(const QString &roomId,
+    qint64 beforeOriginTs) const
+{
+    QList<MatrixTimelineEvent> events;
+    if (!FisOpen || !FDatabase.isOpen() || roomId.isEmpty())
+        return events;
+
+    QSqlQuery query(FDatabase);
+    query.prepare(QStringLiteral(
+        "SELECT room_id, event_id, event_type, sender, origin_ts, message_type, content, metadata "
+        "FROM timeline_events WHERE room_id = :room_id "
+        "AND (:before_ts <= 0 OR origin_ts < :before_ts) "
+        "ORDER BY origin_ts ASC, event_id ASC"));
+    query.bindValue(QStringLiteral(":room_id"), roomId);
+    query.bindValue(QStringLiteral(":before_ts"), beforeOriginTs);
+    if (!query.exec())
+        return events;
+    while (query.next())
+        events.append(timelineEventFromRecord(query.record()));
+    return events;
+}
+
 bool MatrixDatabase::loadTimelineEvent(const QString &roomId, const QString &eventId,
                                        MatrixTimelineEvent &event) const
 {
